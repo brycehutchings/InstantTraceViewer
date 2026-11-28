@@ -1,5 +1,6 @@
 ﻿using System;
 using InstantTraceViewer;
+using InstantTraceViewer.Perfetto;
 
 namespace InstantTraceViewerUI.Perfetto
 {

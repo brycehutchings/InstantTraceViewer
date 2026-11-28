@@ -1,8 +1,6 @@
-﻿using System;
-using System.Collections.Generic;
-using Perfetto.Protos;
+﻿using Perfetto.Protos;
 
-namespace InstantTraceViewerUI.Perfetto
+namespace InstantTraceViewer.Perfetto
 {
     internal class InternedStringManager
     {

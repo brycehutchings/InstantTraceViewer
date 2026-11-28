@@ -1,9 +1,6 @@
-﻿using InstantTraceViewer;
-using System;
-
-namespace InstantTraceViewerUI.Perfetto
+﻿namespace InstantTraceViewer.Perfetto
 {
-    internal enum Source {
+    public enum Source {
         Metadata,
 
         TrackEvent,
@@ -18,12 +15,12 @@ namespace InstantTraceViewerUI.Perfetto
         LogcatKernel,
     };
 
-    internal enum Category { 
+    public enum Category { 
         None,Begin,
         End,
     }
 
-    internal enum Priority
+    public enum Priority
     {
         Verbose,
         Debug,
@@ -33,7 +30,7 @@ namespace InstantTraceViewerUI.Perfetto
         Fatal,
     }
 
-    internal struct PerfettoRecord
+    public struct PerfettoRecord
     {
         public int Pid;
         public string ProcessName;

@@ -1,9 +1,6 @@
-﻿using System.Collections.Generic;
-using System.Linq;
-using Perfetto.Protos;
-using Windows.Networking.Sockets;
+﻿using Perfetto.Protos;
 
-namespace InstantTraceViewerUI.Perfetto
+namespace InstantTraceViewer.Perfetto
 {
     internal class ProcessThreadTracker
     {
@@ -67,33 +64,33 @@ namespace InstantTraceViewerUI.Perfetto
             }
         }
 
-        public ThreadData GetThreadData(TracePacket packet)
+        public ThreadData GetThreadData(ulong? trackUuid, uint trustedPacketSequenceId)
         {
             ThreadData threadData = null;
-            if (packet.TrackEvent?.HasTrackUuid ?? false)
+            if (trackUuid.HasValue)
             {
-                _threadNameByUuid.TryGetValue(packet.TrackEvent.TrackUuid, out threadData);
+                _threadNameByUuid.TryGetValue(trackUuid.Value, out threadData);
             }
 
             if (threadData == null)
             {
-                _threadNameByTrustedPacketSequenceId.TryGetValue(packet.TrustedPacketSequenceId, out threadData);
+                _threadNameByTrustedPacketSequenceId.TryGetValue(trustedPacketSequenceId, out threadData);
             }
 
             return threadData;
         }
 
-        public ProcessData GetProcessData(TracePacket packet, ThreadData? threadData)
+        public ProcessData GetProcessData(ulong? trackUuid, uint trustedPacketSequenceId, ThreadData? threadData)
         {
             ProcessData processData = null;
-            if (packet.TrackEvent?.HasTrackUuid ?? false)
+            if (trackUuid.HasValue)
             {
-                _processNameByUuid.TryGetValue(packet.TrackEvent.TrackUuid, out processData);
+                _processNameByUuid.TryGetValue(trackUuid.Value, out processData);
             }
 
             if (processData == null)
             {
-                _processNameByTrustedPacketSequenceId.TryGetValue(packet.TrustedPacketSequenceId, out processData);
+                _processNameByTrustedPacketSequenceId.TryGetValue(trustedPacketSequenceId, out processData);
             }
 
             if (processData == null && threadData != null)
