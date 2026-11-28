@@ -11,6 +11,7 @@ with filtering and graphical visualizations to help you quickly understand your 
 Real-time trace sources supported:
 * Event Tracing for Windows (ETW)
 * Android Logcat
+* Android Perfetto (using a Perfetto trace config `.pbtx` file)
 
 Supported file formats:
 * ETL (Event Tracing for Windows)

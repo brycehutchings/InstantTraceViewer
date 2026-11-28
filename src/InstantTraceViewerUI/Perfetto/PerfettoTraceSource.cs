@@ -20,7 +20,7 @@ namespace InstantTraceViewerUI.Perfetto
         public static readonly TraceSourceSchemaColumn ColumnTime = new TraceSourceSchemaColumn { Name = "Time", DefaultColumnSize = 9.00f };
         public static readonly TraceSourceSchemaColumn ColumnData = new TraceSourceSchemaColumn { Name = "Data", DefaultColumnSize = null };
 
-        private static readonly TraceTableSchema _schema = new TraceTableSchema
+        internal static readonly TraceTableSchema Schema = new TraceTableSchema
         {
             Columns = [ColumnProcess, ColumnThread, ColumnSource, ColumnName, ColumnCategory, ColumnPriority, ColumnTime, ColumnData],
             TimestampColumn = ColumnTime,
@@ -79,7 +79,7 @@ namespace InstantTraceViewerUI.Perfetto
                 {
                     RecordSnapshot = _traceRecords.CreateSnapshot(),
                     GenerationId = _generationId,
-                    Schema = _schema,
+                    Schema = Schema,
                 };
             }
             finally

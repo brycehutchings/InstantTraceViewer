@@ -26,6 +26,7 @@ namespace InstantTraceViewerUI
         }
 
         private readonly AdbClient _adbClient = new AdbClient();
+        private const string PerfettoConfigFileFilter = "*.pbtx;*.pbtxt;*.txtpb;*.textproto";
         private CancellationTokenSource _adbDevicesTokenSource = new CancellationTokenSource();
         private Task _adbDevicesTask = null;
         private IReadOnlyList<AdbDevice> _adbDevices = null;
@@ -518,6 +519,33 @@ namespace InstantTraceViewerUI
                                     ShowMessageBox($"Failed to open logcat: {ex.Message}", "Error", isError: true);
                                 }
                             }
+
+                            if (ImGui.MenuItem("Open Perfetto live session from config..."))
+                            {
+                                // TODO: This blocks the render thread
+                                string file = FileDialog.OpenFile($"Perfetto trace config ({PerfettoConfigFileFilter})|{PerfettoConfigFileFilter}",
+                                    Settings.PerfettoConfigOpenLocation);
+                                if (!string.IsNullOrEmpty(file))
+                                {
+                                    Settings.PerfettoConfigOpenLocation = Path.GetDirectoryName(file);
+                                    OpenLivePerfettoSession(device, file);
+                                }
+                            }
+
+                            IReadOnlyList<string> perfettoConfigMru = Settings.GetRecentlyOpenedPerfettoConfig();
+                            if (perfettoConfigMru.Count > 0 && ImGui.BeginMenu("Recent Perfetto configs (live)"))
+                            {
+                                foreach (var file in perfettoConfigMru)
+                                {
+                                    if (ImGui.MenuItem(file))
+                                    {
+                                        OpenLivePerfettoSession(device, file);
+                                    }
+                                }
+
+                                ImGui.EndMenu();
+                            }
+
                             ImGui.EndMenu();
                         }
                     }
@@ -562,6 +590,21 @@ namespace InstantTraceViewerUI
                 }
 
                 ImGui.EndMainMenuBar();
+            }
+        }
+
+        private void OpenLivePerfettoSession(AdbDevice device, string configFile)
+        {
+            Settings.AddRecentlyOpenedPerfettoConfig(configFile);
+            try
+            {
+                var traceConfig = InstantTraceViewer.Perfetto.ProtobufTextFormatParser.Parse<global::Perfetto.Protos.TraceConfig>(File.ReadAllText(configFile));
+                var liveTraceSource = new Perfetto.LivePerfettoTraceSource(_adbClient, device, Path.GetFileNameWithoutExtension(configFile), traceConfig);
+                _windows.Add(new LogViewerWindow(liveTraceSource));
+            }
+            catch (Exception ex)
+            {
+                ShowMessageBox($"Failed to open Perfetto trace config {configFile}.\n\n{ex.Message}", "Error", isError: true);
             }
         }
 
