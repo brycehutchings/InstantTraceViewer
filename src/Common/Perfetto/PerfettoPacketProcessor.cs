@@ -40,7 +40,11 @@ namespace InstantTraceViewer.Perfetto
         private readonly InternedStringManager _internedStringManager = new();
         private readonly ProcessThreadTracker _processThreadTracker = new();
         private readonly PerfettoClockConverter _clockConverter = new();
+        private readonly PacketTimestampResolver _timestampResolver = new();
         private readonly Dictionary<uint, Stack<string>> _sliceBeginNames = new();
+
+        // The resolved timestamp of the packet currently being processed.
+        private (BuiltinClock Clock, ulong Timestamp)? _currentPacketTimestamp;
 
         private List<PendingRecord> _pendingRecords = new();
         private List<FtraceEvent> _pendingFtracePrints = new();
@@ -73,6 +77,12 @@ namespace InstantTraceViewer.Perfetto
         {
             _processThreadTracker.ProcessPacket(packet);
             _clockConverter.ProcessPacket(packet);
+
+            _currentPacketTimestamp = _timestampResolver.ProcessPacket(packet);
+            if (_currentPacketTimestamp is { Clock: BuiltinClock.Boottime } bootTimestamp)
+            {
+                _clockConverter.ObserveBootTimestamp(bootTimestamp.Timestamp);
+            }
 
             // Interned strings may be reset or overridden and so the interned string manager can't be precomputed.
             // It must be used as it is consuming packets.
@@ -212,13 +222,13 @@ namespace InstantTraceViewer.Perfetto
             return record;
         }
 
-        private static PendingRecord CreatePacketPendingRecord(TracePacket packet, PerfettoRecord record, NameResolution nameResolution)
+        private PendingRecord CreatePacketPendingRecord(TracePacket packet, PerfettoRecord record, NameResolution nameResolution)
             => new PendingRecord
             {
                 Record = record,
-                TimestampKind = packet.HasTimestamp ? TimestampKind.Clock : TimestampKind.Earliest,
-                Clock = packet.HasTimestampClockId ? (BuiltinClock)packet.TimestampClockId : BuiltinClock.Boottime,
-                RawTimestamp = packet.Timestamp,
+                TimestampKind = _currentPacketTimestamp.HasValue ? TimestampKind.Clock : TimestampKind.Earliest,
+                Clock = _currentPacketTimestamp?.Clock ?? BuiltinClock.Boottime,
+                RawTimestamp = _currentPacketTimestamp?.Timestamp ?? 0,
                 NameResolution = nameResolution,
                 TrackUuid = packet.TrackEvent?.HasTrackUuid ?? false ? packet.TrackEvent.TrackUuid : null,
                 TrustedPacketSequenceId = packet.TrustedPacketSequenceId,

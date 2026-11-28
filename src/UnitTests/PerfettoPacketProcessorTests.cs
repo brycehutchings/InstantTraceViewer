@@ -156,6 +156,39 @@ namespace UnitTests
         }
 
         [TestMethod]
+        public void IncrementalSequenceClockTimestampsAreAccumulated()
+        {
+            const uint sequenceId = 7;
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket
+            {
+                TrustedPacketSequenceId = sequenceId,
+                SequenceFlags = 1, // SEQ_INCREMENTAL_STATE_CLEARED
+                TracePacketDefaults = new TracePacketDefaults { TimestampClockId = 64 },
+            });
+            processor.ProcessPacket(new TracePacket
+            {
+                TrustedPacketSequenceId = sequenceId,
+                ClockSnapshot = new ClockSnapshot
+                {
+                    Clocks =
+                    {
+                        new ClockSnapshot.Types.Clock { ClockId = (uint)BuiltinClock.Boottime, Timestamp = 5000 },
+                        new ClockSnapshot.Types.Clock { ClockId = 64, Timestamp = 0, IsIncremental = true },
+                    },
+                },
+            });
+            processor.ProcessPacket(SliceBeginPacket(100, sequenceId, "A", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(50, sequenceId, "B", trackUuid: 1));
+
+            var records = processor.TakeRecords();
+
+            Assert.AreEqual(BootToDateTime(5100), records.Single(r => r.Name == "A").Timestamp);
+            Assert.AreEqual(BootToDateTime(5150), records.Single(r => r.Name == "B").Timestamp);
+        }
+
+        [TestMethod]
         public void FtracePrintsAreMatchedInTimestampOrderAcrossTakes()
         {
             var processor = new PerfettoPacketProcessor();

@@ -24,13 +24,13 @@ namespace InstantTraceViewer.Perfetto
             {
                 _clockSnapshots.Add(packet.ClockSnapshot);
             }
+        }
 
-            if (packet.HasTimestamp && (packet.TimestampClockId == (int)BuiltinClock.Boottime || packet.TimestampClockId == 0 /* 0 indicates default which is boottime */))
+        public void ObserveBootTimestamp(ulong bootTimestamp)
+        {
+            if (!_earliestBootTimestamp.HasValue || bootTimestamp < _earliestBootTimestamp.Value)
             {
-                if (!_earliestBootTimestamp.HasValue || packet.Timestamp < _earliestBootTimestamp.Value)
-                {
-                    _earliestBootTimestamp = packet.Timestamp;
-                }
+                _earliestBootTimestamp = bootTimestamp;
             }
         }
 
