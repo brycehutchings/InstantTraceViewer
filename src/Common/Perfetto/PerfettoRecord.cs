@@ -1,6 +1,7 @@
-﻿namespace InstantTraceViewer.Perfetto
+namespace InstantTraceViewer.Perfetto
 {
-    public enum Source {
+    public enum Source
+    {
         Metadata,
 
         TrackEvent,
@@ -15,9 +16,12 @@
         LogcatKernel,
     };
 
-    public enum Category { 
-        None,Begin,
+    public enum EventType
+    {
+        None,
+        Begin,
         End,
+        Counter,
     }
 
     public enum Priority
@@ -38,7 +42,10 @@
         public string ThreadName;
         public string Name;
         public Source Source;
-        public Category Category;
+        public EventType Type;
+
+        // Comma-separated TrackEvent (or counter track) categories.
+        public string Category;
         public Priority Priority;
         public DateTime Timestamp;
         public NamedValue[] NamedValues;

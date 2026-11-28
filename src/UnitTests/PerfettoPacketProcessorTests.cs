@@ -1,3 +1,5 @@
+using Google.Protobuf;
+using InstantTraceViewer;
 using InstantTraceViewer.Perfetto;
 using Perfetto.Protos;
 
@@ -100,9 +102,9 @@ namespace UnitTests
 
             Assert.HasCount(2, records);
             Assert.AreEqual("Work", records[0].Name);
-            Assert.AreEqual(Category.Begin, records[0].Category);
+            Assert.AreEqual(EventType.Begin, records[0].Type);
             Assert.AreEqual("Work", records[1].Name, "SliceEnd name should be inferred from the matching SliceBegin.");
-            Assert.AreEqual(Category.End, records[1].Category);
+            Assert.AreEqual(EventType.End, records[1].Type);
             foreach (var record in records)
             {
                 Assert.AreEqual(10, record.Pid);
@@ -114,18 +116,46 @@ namespace UnitTests
         }
 
         [TestMethod]
-        public void TimestampsUseNearestClockSnapshot()
+        public void TimestampsUseLatestPrecedingClockSnapshot()
         {
             var processor = new PerfettoPacketProcessor();
             processor.ProcessPacket(ClockSnapshotPacket(1000, realtimeOffset: RealtimeOffset));
             processor.ProcessPacket(ClockSnapshotPacket(1_000_000, realtimeOffset: RealtimeOffset + 500));
-            processor.ProcessPacket(SliceBeginPacket(2000, sequenceId: 1, "Early", trackUuid: 1));
-            processor.ProcessPacket(SliceBeginPacket(990_000, sequenceId: 1, "Late", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(500, sequenceId: 1, "BeforeFirst", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(990_000, sequenceId: 1, "Middle", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(1_100_000, sequenceId: 1, "AfterSecond", trackUuid: 1));
 
             var records = processor.TakeRecords();
 
-            Assert.AreEqual(BootToDateTime(2000, RealtimeOffset), records.Single(r => r.Name == "Early").Timestamp);
-            Assert.AreEqual(BootToDateTime(990_000, RealtimeOffset + 500), records.Single(r => r.Name == "Late").Timestamp);
+            // Like trace_processor, the latest snapshot at or before the timestamp is used, or else the first snapshot.
+            Assert.AreEqual(BootToDateTime(500, RealtimeOffset), records.Single(r => r.Name == "BeforeFirst").Timestamp);
+            Assert.AreEqual(BootToDateTime(990_000, RealtimeOffset), records.Single(r => r.Name == "Middle").Timestamp);
+            Assert.AreEqual(BootToDateTime(1_100_000, RealtimeOffset + 500), records.Single(r => r.Name == "AfterSecond").Timestamp);
+        }
+
+        [TestMethod]
+        public void TimestampsConvertThroughIntermediateClocks()
+        {
+            var processor = new PerfettoPacketProcessor();
+
+            // No snapshot has both MONOTONIC and REALTIME, so conversion must go through BOOTTIME.
+            processor.ProcessPacket(new TracePacket
+            {
+                ClockSnapshot = new ClockSnapshot
+                {
+                    Clocks =
+                    {
+                        new ClockSnapshot.Types.Clock { ClockId = (uint)BuiltinClock.Monotonic, Timestamp = 100 },
+                        new ClockSnapshot.Types.Clock { ClockId = (uint)BuiltinClock.Boottime, Timestamp = 1100 },
+                    },
+                },
+            });
+            processor.ProcessPacket(ClockSnapshotPacket(1100));
+            var packet = SliceBeginPacket(200, sequenceId: 1, "A", trackUuid: 1);
+            packet.TimestampClockId = (uint)BuiltinClock.Monotonic;
+            processor.ProcessPacket(packet);
+
+            Assert.AreEqual(BootToDateTime(1200), processor.TakeRecords().Single().Timestamp);
         }
 
         [TestMethod]
@@ -210,9 +240,193 @@ namespace UnitTests
             var secondTake = processor.TakeRecords();
 
             CollectionAssert.AreEqual(new[] { "Outer", "Inner", "Inner" }, firstTake.Select(r => r.Name).ToArray());
-            CollectionAssert.AreEqual(new[] { Category.Begin, Category.Begin, Category.End }, firstTake.Select(r => r.Category).ToArray());
+            CollectionAssert.AreEqual(new[] { EventType.Begin, EventType.Begin, EventType.End }, firstTake.Select(r => r.Type).ToArray());
             Assert.AreEqual("Outer", secondTake.Single().Name);
-            Assert.AreEqual(Category.End, secondTake.Single().Category);
+            Assert.AreEqual(EventType.End, secondTake.Single().Type);
+        }
+
+        private static TracePacket TrackDescriptorPacket(TrackDescriptor descriptor, uint sequenceId = 1) => new TracePacket { TrustedPacketSequenceId = sequenceId, TrackDescriptor = descriptor };
+
+        [TestMethod]
+        public void CounterTracksProvideNameUnitsAndIncrementalValues()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(TrackDescriptorPacket(new TrackDescriptor { Uuid = 1, Process = new ProcessDescriptor { Pid = 10, ProcessName = "myproc" } }));
+            processor.ProcessPacket(TrackDescriptorPacket(new TrackDescriptor
+            {
+                Uuid = 2,
+                ParentUuid = 1,
+                Name = "MemoryKb",
+                Counter = new CounterDescriptor { IsIncremental = true, UnitMultiplier = 1024, Unit = CounterDescriptor.Types.Unit.SizeBytes, Categories = { "memory" } },
+            }));
+            foreach (long delta in new long[] { 5, 3 })
+            {
+                processor.ProcessPacket(new TracePacket { Timestamp = 100, TrustedPacketSequenceId = 1, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Counter, TrackUuid = 2, CounterValue = delta } });
+            }
+
+            var records = processor.TakeRecords();
+
+            Assert.HasCount(2, records);
+            Assert.IsTrue(records.All(r => r.Name == "MemoryKb" && r.Type == EventType.Counter && r.Category == "memory" && r.Pid == 10 && r.ProcessName == "myproc"));
+            CollectionAssert.AreEqual(new object[] { 5.0 * 1024, 8.0 * 1024 }, records.Select(r => r.NamedValues[0].Value).ToArray());
+            Assert.AreEqual("bytes", records[0].NamedValues[1].Value);
+        }
+
+        [TestMethod]
+        public void SlicesNestPerTrackAndUseDefaultTrack()
+        {
+            const uint sequenceId = 3;
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(TrackDescriptorPacket(new TrackDescriptor { Uuid = 1, Thread = new ThreadDescriptor { Pid = 10, Tid = 11, ThreadName = "main" } }, sequenceId));
+            processor.ProcessPacket(TrackDescriptorPacket(new TrackDescriptor { Uuid = 2, Name = "AsyncTrack" }, sequenceId));
+            processor.ProcessPacket(new TracePacket { TrustedPacketSequenceId = sequenceId, TracePacketDefaults = new TracePacketDefaults { TrackEventDefaults = new TrackEventDefaults { TrackUuid = 1 } } });
+
+            // Slices on two tracks written by the same sequence overlap without nesting.
+            processor.ProcessPacket(new TracePacket { Timestamp = 10, TrustedPacketSequenceId = sequenceId, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.SliceBegin, Name = "OnThread", Categories = { "cat1", "cat2" } } });
+            processor.ProcessPacket(SliceBeginPacket(20, sequenceId, "OnAsync", trackUuid: 2));
+            processor.ProcessPacket(new TracePacket { Timestamp = 30, TrustedPacketSequenceId = sequenceId, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.SliceEnd } });
+            processor.ProcessPacket(SliceEndPacket(40, sequenceId, trackUuid: 2));
+            processor.ProcessPacket(SliceEndPacket(50, sequenceId, trackUuid: 2)); // Unmatched end is ignored.
+
+            var records = processor.TakeRecords();
+
+            CollectionAssert.AreEqual(new[] { "OnThread", "OnAsync", "OnThread", "OnAsync" }, records.Select(r => r.Name).ToArray());
+            Assert.AreEqual("cat1,cat2", records[0].Category);
+            Assert.AreEqual("main", records[0].ThreadName, "The default track from TracePacketDefaults is used.");
+            Assert.AreEqual("AsyncTrack", records[1].NamedValues.Single(v => v.Name == "track").Value);
+        }
+
+        [TestMethod]
+        public void DebugAnnotationsFormatNestedAndInternedValues()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket
+            {
+                TrustedPacketSequenceId = 1,
+                SequenceFlags = 1,
+                InternedData = new InternedData { DebugAnnotationStringValues = { new InternedString { Iid = 7, Str = Google.Protobuf.ByteString.CopyFromUtf8("interned") } } },
+            });
+            var trackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "E", TrackUuid = 1 };
+            trackEvent.DebugAnnotations.Add(new DebugAnnotation { Name = "s", StringValueIid = 7 });
+            trackEvent.DebugAnnotations.Add(new DebugAnnotation { Name = "arr", ArrayValues = { new DebugAnnotation { IntValue = 1 }, new DebugAnnotation { BoolValue = true } } });
+            trackEvent.DebugAnnotations.Add(new DebugAnnotation { Name = "dict", DictEntries = { new DebugAnnotation { Name = "k", DoubleValue = 1.5 } } });
+            trackEvent.DebugAnnotations.Add(new DebugAnnotation { Name = "p", PointerValue = 0xAB });
+            trackEvent.DebugAnnotations.Add(new DebugAnnotation { Name = "proto", ProtoTypeName = ".perfetto.protos.SourceLocation", ProtoValue = new SourceLocation { FileName = "a.cc" }.ToByteString() });
+            processor.ProcessPacket(new TracePacket { Timestamp = 10, TrustedPacketSequenceId = 1, TrackEvent = trackEvent });
+
+            var values = processor.TakeRecords().Single().NamedValues.ToDictionary(v => v.Name, v => (string)v.Value);
+
+            Assert.AreEqual("interned", values["s"]);
+            Assert.AreEqual("[1, true]", values["arr"]);
+            Assert.AreEqual("{k=1.5}", values["dict"]);
+            Assert.AreEqual("0xAB", values["p"]);
+            Assert.AreEqual("{ \"fileName\": \"a.cc\" }", values["proto"]);
+        }
+
+        [TestMethod]
+        public void PacketsNeedingLostIncrementalStateAreSkipped()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            // Incremental state is invalid until first cleared, since the start of the sequence may have been lost.
+            processor.ProcessPacket(new TracePacket { Timestamp = 5, TrustedPacketSequenceId = 1, SequenceFlags = 2, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "Uncleared", TrackUuid = 1 } });
+            processor.ProcessPacket(new TracePacket { TrustedPacketSequenceId = 1, SequenceFlags = 1, InternedData = new InternedData { EventNames = { new EventName { Iid = 1, Name = "Before" } } } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 10, TrustedPacketSequenceId = 1, SequenceFlags = 2, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, NameIid = 1, TrackUuid = 1 } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 20, TrustedPacketSequenceId = 1, SequenceFlags = 2, PreviousPacketDropped = true, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, NameIid = 1, TrackUuid = 1 } });
+            processor.ProcessPacket(new TracePacket { TrustedPacketSequenceId = 1, SequenceFlags = 1, InternedData = new InternedData { EventNames = { new EventName { Iid = 1, Name = "After" } } } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 30, TrustedPacketSequenceId = 1, SequenceFlags = 2, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, NameIid = 1, TrackUuid = 1 } });
+
+            CollectionAssert.AreEqual(new[] { "Before", "After" }, processor.TakeRecords().Select(r => r.Name).ToArray());
+            Assert.AreEqual(2, processor.SkippedPacketCount);
+        }
+
+        [TestMethod]
+        public void EventsOnTracksWithMissingParentAreDropped()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket { TrackDescriptor = new TrackDescriptor { Uuid = 1, ParentUuid = 99, Counter = new CounterDescriptor() } });
+            processor.ProcessPacket(new TracePacket { TrackDescriptor = new TrackDescriptor { Uuid = 2, Name = "Root" } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 10, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Counter, CounterValue = 1, TrackUuid = 1 } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 20, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "Valid", TrackUuid = 2 } });
+            // Unknown tracks are treated as root tracks, not as invalid.
+            processor.ProcessPacket(new TracePacket { Timestamp = 30, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "Unknown", TrackUuid = 3 } });
+
+            CollectionAssert.AreEqual(new[] { "Valid", "Unknown" }, processor.TakeRecords().Select(r => r.Name).ToArray());
+            Assert.AreEqual(1, processor.InvalidTrackEventCount);
+        }
+
+        [TestMethod]
+        public void ReusedPidUsesNameCurrentAtRecordTime()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket { Timestamp = 100, ProcessTree = new ProcessTree { Processes = { new ProcessTree.Types.Process { Pid = 10, Cmdline = { "first" } } } } });
+            processor.ProcessPacket(FtracePrintPacket((150, 10, "I|10|A")));
+            processor.ProcessPacket(new TracePacket { Timestamp = 200, ProcessTree = new ProcessTree { Processes = { new ProcessTree.Types.Process { Pid = 10, Cmdline = { "second" } } } } });
+            processor.ProcessPacket(FtracePrintPacket((250, 10, "I|10|B")));
+
+            var records = processor.TakeRecords();
+
+            Assert.AreEqual("first", records.Single(r => r.Name == "A").ProcessName);
+            Assert.AreEqual("second", records.Single(r => r.Name == "B").ProcessName);
+        }
+
+        [TestMethod]
+        public void SystraceAsyncTrackAndCounterFormats()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(FtracePrintPacket(
+                (10, 11, "G|10|Track|Work|5"),
+                (20, 12, "H|10|Track|5"),
+                (30, 11, "N|10|Track|Mark"),
+                (40, 11, "C|10|Queue|42|Blob"),
+                (50, 11, "S|10|Async|7"),
+                (60, 11, "F|10|Async|7"),
+                (70, 11, "not a systrace event")));
+
+            var records = processor.TakeRecords();
+
+            CollectionAssert.AreEqual(new[] { "Work", "Work", "Mark", "Queue", "Async", "Async" }, records.Select(r => r.Name).ToArray());
+            CollectionAssert.AreEqual(new[] { EventType.Begin, EventType.End, EventType.None, EventType.Counter, EventType.Begin, EventType.End }, records.Select(r => r.Type).ToArray());
+            Assert.IsTrue(records.All(r => r.Pid == 10));
+            Assert.AreEqual(42L, records[3].NamedValues.Single(v => v.Name == "value").Value);
+        }
+
+        [TestMethod]
+        public void AndroidLogArgsAndUnspecifiedPriority()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            var logEvent = new AndroidLogPacket.Types.LogEvent { LogId = AndroidLogId.LidEvents, Prio = AndroidLogPriority.PrioUnspecified, Tag = "am_proc_start", Timestamp = RealtimeOffset + 5 };
+            logEvent.Args.Add(new AndroidLogPacket.Types.LogEvent.Types.Arg { Name = "pid", IntValue = 10 });
+            logEvent.Args.Add(new AndroidLogPacket.Types.LogEvent.Types.Arg { Name = "name", StringValue = "app" });
+            processor.ProcessPacket(new TracePacket { AndroidLog = new AndroidLogPacket { Events = { logEvent } } });
+
+            var record = processor.TakeRecords().Single();
+
+            Assert.AreEqual(Priority.Info, record.Priority, "Like trace_processor, a missing priority is shown as info.");
+            Assert.AreEqual("pid:10 name:app", NamedValue.GetCollectionString(record.NamedValues, allowMultiline: false));
+        }
+
+        [TestMethod]
+        public void CompressedPacketsAreDecompressed()
+        {
+            var inner = new Trace { Packet = { ClockSnapshotPacket(1), SliceBeginPacket(10, 1, "Compressed", trackUuid: 1) } };
+            using var compressed = new MemoryStream();
+            using (var zlib = new System.IO.Compression.ZLibStream(compressed, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                inner.WriteTo(zlib);
+            }
+
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(new TracePacket { CompressedPackets = Google.Protobuf.ByteString.CopyFrom(compressed.ToArray()) });
+
+            Assert.AreEqual("Compressed", processor.TakeRecords().Single().Name);
         }
     }
 }

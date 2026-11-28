@@ -31,10 +31,14 @@ namespace InstantTraceViewerUI.Perfetto
                     traceRecord.Tid <= 0 ? string.Empty :
                     !string.IsNullOrEmpty(traceRecord.ThreadName) ? $"{traceRecord.Tid} ({traceRecord.ThreadName})" : traceRecord.Tid.ToString();
             }
+            else if (column == PerfettoTraceSource.ColumnType)
+            {
+                return traceRecord.Type == EventType.None ? "" :
+                    traceRecord.Type.ToString();
+            }
             else if (column == PerfettoTraceSource.ColumnCategory)
             {
-                return traceRecord.Category == Category.None ? "" :
-                    traceRecord.Category.ToString();
+                return traceRecord.Category ?? string.Empty;
             }
             else if (column == PerfettoTraceSource.ColumnPriority)
             {
@@ -75,18 +79,18 @@ namespace InstantTraceViewerUI.Perfetto
                throw new NotSupportedException();
 
         public UnifiedLevel GetColumnValueUnifiedLevel(int rowIndex, TraceSourceSchemaColumn column)
-            => column == PerfettoTraceSource.ColumnPriority ? ConvertCategoryToLevel(RecordSnapshot[rowIndex].Priority) :
+            => column == PerfettoTraceSource.ColumnPriority ? ConvertPriorityToLevel(RecordSnapshot[rowIndex].Priority) :
                throw new NotSupportedException();
 
         public UnifiedOpcode GetColumnValueUnifiedOpcode(int rowIndex, TraceSourceSchemaColumn column)
-            => RecordSnapshot[rowIndex].Category switch
+            => RecordSnapshot[rowIndex].Type switch
             {
-                Category.Begin => UnifiedOpcode.Start,
-                Category.End => UnifiedOpcode.Stop,
+                EventType.Begin => UnifiedOpcode.Start,
+                EventType.End => UnifiedOpcode.Stop,
                 _ => UnifiedOpcode.None
             };
 
-        private UnifiedLevel ConvertCategoryToLevel(Priority priority)
+        private UnifiedLevel ConvertPriorityToLevel(Priority priority)
             => priority == Priority.Verbose ? UnifiedLevel.Verbose :
                priority == Priority.Debug ? UnifiedLevel.Verbose :
                priority == Priority.Info ? UnifiedLevel.Info :

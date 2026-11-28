@@ -1,36 +1,41 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Threading;
 using System.Collections.Generic;
+using Hexa.NET.ImGui;
 using InstantTraceViewer;
 using InstantTraceViewer.Perfetto;
-using Google.Protobuf;
-using Perfetto.Protos;
 
 namespace InstantTraceViewerUI.Perfetto
 {
-    internal class PerfettoTraceSource : ITraceSource
+    internal class PerfettoTraceSource : ITraceSource, ITraceSourceGuiExtensions
     {
         public static readonly TraceSourceSchemaColumn ColumnProcess = new TraceSourceSchemaColumn { Name = "Process", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnThread = new TraceSourceSchemaColumn { Name = "Thread", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnSource = new TraceSourceSchemaColumn { Name = "Source", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnName = new TraceSourceSchemaColumn { Name = "Name", DefaultColumnSize = 8.75f };
-        public static readonly TraceSourceSchemaColumn ColumnCategory = new TraceSourceSchemaColumn { Name = "Category", DefaultColumnSize = 3.75f };
+        public static readonly TraceSourceSchemaColumn ColumnType = new TraceSourceSchemaColumn { Name = "Type", DefaultColumnSize = 3.75f };
+        public static readonly TraceSourceSchemaColumn ColumnCategory = new TraceSourceSchemaColumn { Name = "Category", DefaultColumnSize = 5.00f };
         public static readonly TraceSourceSchemaColumn ColumnPriority = new TraceSourceSchemaColumn { Name = "Priority", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnTime = new TraceSourceSchemaColumn { Name = "Time", DefaultColumnSize = 9.00f };
         public static readonly TraceSourceSchemaColumn ColumnData = new TraceSourceSchemaColumn { Name = "Data", DefaultColumnSize = null };
 
         internal static readonly TraceTableSchema Schema = new TraceTableSchema
         {
-            Columns = [ColumnProcess, ColumnThread, ColumnSource, ColumnName, ColumnCategory, ColumnPriority, ColumnTime, ColumnData],
+            Columns = [ColumnProcess, ColumnThread, ColumnSource, ColumnName, ColumnType, ColumnCategory, ColumnPriority, ColumnTime, ColumnData],
             TimestampColumn = ColumnTime,
             ProviderColumn = ColumnSource,
             UnifiedLevelColumn = ColumnPriority,
-            UnifiedOpcodeColumn = ColumnCategory,
+            UnifiedOpcodeColumn = ColumnType,
             ProcessIdColumn = ColumnProcess,
             ThreadIdColumn = ColumnThread,
             NameColumn = ColumnName,
         };
+
+        public static readonly string[] FileExtensions = [".perfetto-trace", ".perfetto_trace", ".pftrace", ".perfetto-trace.gz", ".perfetto_trace.gz", ".pftrace.gz"];
+
+        public static bool IsPerfettoFile(string path)
+            => Array.Exists(FileExtensions, extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
 
         private readonly FileStream _fileStream;
         private readonly string _displayName;
@@ -40,6 +45,8 @@ namespace InstantTraceViewerUI.Perfetto
         private int _generationId = 0;
         private readonly CancellationTokenSource _tokenSource = new CancellationTokenSource();
         private readonly Thread _readThread;
+        private volatile string _loadError;
+        private volatile int _lostEvents;
 
         public PerfettoTraceSource(string perfettoPath)
         {
@@ -64,7 +71,8 @@ namespace InstantTraceViewerUI.Perfetto
             throw new NotImplementedException();
         }
 
-        public int LostEvents => 0;
+        // Packets that were skipped: malformed, or depending on incremental state that was lost with dropped packets.
+        public int LostEvents => _lostEvents;
 
         // Perfetto records must be sorted before they are shown. Unless the trace has service events that allow records to be released
         // incrementally (write_into_file traces), nothing can be shown until the whole trace has been parsed.
@@ -93,30 +101,45 @@ namespace InstantTraceViewerUI.Perfetto
             _tokenSource.Cancel();
         }
 
+        public void RenderToolstripExtras(IUiCommands uiCommands)
+        {
+            string error = _loadError;
+            if (error == null)
+            {
+                return;
+            }
+
+            ImGui.SameLine();
+            ImGui.PushStyleColor(ImGuiCol.Text, AppTheme.WarningColor);
+            ImGui.TextUnformatted("Trace partially loaded");
+            ImGui.PopStyleColor();
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted(error);
+                ImGui.EndTooltip();
+            }
+        }
+
+        public void RenderActiveWindows(IUiCommands uiCommands)
+        {
+        }
+
         private void ReadThread()
         {
+            var processor = new PerfettoPacketProcessor();
+            int packetCount = 0;
             try
             {
-                var processor = new PerfettoPacketProcessor();
                 using (_fileStream)
-                using (var input = new CodedInputStream(_fileStream, leaveOpen: true))
+                using (Stream stream = PerfettoTraceFile.OpenTraceStream(_fileStream))
                 {
-                    // A trace file is a serialized Trace message, which is a sequence of length-prefixed TracePacket fields.
                     // Read one packet at a time so that records can be shown before the whole file is parsed.
-                    uint packetTag = WireFormat.MakeTag(Trace.PacketFieldNumber, WireFormat.WireType.LengthDelimited);
-                    uint tag;
-                    while ((tag = input.ReadTag()) != 0)
+                    foreach (var packet in PerfettoTraceFile.ReadPackets(stream, processor.OnMalformedPacket))
                     {
                         _tokenSource.Token.ThrowIfCancellationRequested();
-                        if (tag != packetTag)
-                        {
-                            input.SkipLastField();
-                            continue;
-                        }
-
-                        var packet = new TracePacket();
-                        input.ReadMessage(packet);
                         processor.ProcessPacket(packet);
+                        packetCount++;
 
                         // Traces recorded with write_into_file contain service events that allow records to be released early.
                         AddRecords(processor.TakeReadyRecords(_tokenSource.Token));
@@ -129,8 +152,21 @@ namespace InstantTraceViewerUI.Perfetto
             {
                 // Trace source is being disposed.
             }
+            catch (Exception ex)
+            {
+                // Show whatever was read before the error (e.g. a truncated or corrupt file).
+                _loadError = $"Failed to read the trace after {packetCount:N0} packets:\n\n{ex.Message}";
+                try
+                {
+                    AddRecords(processor.TakeRecords(_tokenSource.Token));
+                }
+                catch (Exception)
+                {
+                }
+            }
             finally
             {
+                _lostEvents = processor.SkippedPacketCount + processor.MalformedPacketCount + processor.InvalidTrackEventCount;
                 IsPreprocessingData = false;
             }
         }

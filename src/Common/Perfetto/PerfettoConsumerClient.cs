@@ -89,9 +89,10 @@ namespace InstantTraceViewer.Perfetto
         }
 
         /// <summary>
-        /// Reads (and removes) all data currently in the session's buffers.
+        /// Reads (and removes) all data currently in the session's buffers. Malformed packets are skipped and reported to
+        /// <paramref name="onMalformedPacket"/>.
         /// </summary>
-        public async Task<List<TracePacket>> ReadBuffersAsync(CancellationToken cancellationToken)
+        public async Task<List<TracePacket>> ReadBuffersAsync(CancellationToken cancellationToken, Action<Exception> onMalformedPacket = null)
         {
             var packets = new List<TracePacket>();
 
@@ -105,7 +106,11 @@ namespace InstantTraceViewer.Perfetto
                     slice.Data.WriteTo(packetBuffer);
                     if (slice.LastSliceForPacket)
                     {
-                        packets.Add(TracePacket.Parser.ParseFrom(packetBuffer.GetBuffer().AsSpan(0, (int)packetBuffer.Length)));
+                        TracePacket packet = PerfettoTraceFile.TryParsePacket(packetBuffer.GetBuffer().AsSpan(0, (int)packetBuffer.Length), onMalformedPacket);
+                        if (packet != null)
+                        {
+                            packets.Add(packet);
+                        }
                         packetBuffer.SetLength(0);
                     }
                 }

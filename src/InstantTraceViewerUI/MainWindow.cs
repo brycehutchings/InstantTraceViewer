@@ -79,10 +79,7 @@ namespace InstantTraceViewerUI
                     var tsvTableSource = new TsvTableSource(file, firstRowIsHeader: true, readInBackground: true);
                     _windows.Add(new LogViewerWindow(tsvTableSource));
                 }
-                else if (
-                    string.Equals(Path.GetExtension(file), ".perfetto-trace", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(Path.GetExtension(file), ".perfetto_trace", StringComparison.OrdinalIgnoreCase) ||
-                    file.EndsWith(".perfetto_trace.gz", StringComparison.OrdinalIgnoreCase))
+                else if (Perfetto.PerfettoTraceSource.IsPerfettoFile(file))
                 {
                     var perfettoTableSource = new Perfetto.PerfettoTraceSource(file);
                     _windows.Add(new LogViewerWindow(perfettoTableSource));
@@ -559,7 +556,8 @@ namespace InstantTraceViewerUI
                     if (ImGui.MenuItem($"Open Perfetto capture..."))
                     {
                         // TODO: This blocks the render thread
-                        string file = FileDialog.OpenFile("Perfetto capture file (*.perfetto-trace; *.perfetto_trace; *.perfetto_trace.gz)|*.perfetto-trace;*.perfetto_trace;*.perfetto_trace.gz",
+                        string perfettoFilter = string.Join(';', Perfetto.PerfettoTraceSource.FileExtensions.Select(ext => $"*{ext}"));
+                        string file = FileDialog.OpenFile($"Perfetto capture file ({perfettoFilter})|{perfettoFilter}",
                             Settings.PerfettoOpenLocation);
                         if (!string.IsNullOrEmpty(file))
                         {

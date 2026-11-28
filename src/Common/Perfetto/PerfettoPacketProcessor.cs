@@ -1,53 +1,74 @@
+using System.Globalization;
+using System.IO.Compression;
 using Google.Protobuf;
 using Perfetto.Protos;
 
 namespace InstantTraceViewer.Perfetto
 {
     /// <summary>
-    /// Converts Perfetto trace packets into <see cref="PerfettoRecord"/>s.
-    /// Packets must be given in arrival order (the order they appear in the trace) because interned data and slice
-    /// begin/end matching are tracked per packet sequence. Records are held until taken, at which point timestamps are
-    /// converted, process/thread names are resolved and the records are sorted by timestamp.
+    /// Converts Perfetto trace packets into <see cref="PerfettoRecord"/>s. The structure follows trace_processor:
+    /// packets are tokenized in arrival order (incremental state, interned data, clocks and slice nesting are per packet
+    /// sequence and must be applied in the order they were written), held in a sorting stage, and finally resolved
+    /// (timestamps converted, track/process/thread names looked up) and released in timestamp order.
     /// </summary>
     public class PerfettoPacketProcessor
     {
         private static readonly JsonFormatter JsonFormatter = new JsonFormatter(JsonFormatter.Settings.Default.WithIndentation());
 
-        private enum TimestampKind
-        {
-            Earliest, // Packet has no timestamp.
-            Clock,
-        }
+        private const uint SeqIncrementalStateCleared = 1; // TracePacket.SequenceFlags.SEQ_INCREMENTAL_STATE_CLEARED
+        private const uint SeqNeedsIncrementalState = 2; // TracePacket.SequenceFlags.SEQ_NEEDS_INCREMENTAL_STATE
 
         private enum NameResolution
         {
             None,
-            Track, // Resolve process/thread from the track uuid or packet sequence.
+            Track, // Resolve process/thread (and counter names) from the track.
             PidTid, // Resolve process/thread names from the record's pid/tid.
         }
 
         private struct PendingRecord
         {
             public PerfettoRecord Record;
-            public TimestampKind TimestampKind;
-            public BuiltinClock Clock;
-            public ulong RawTimestamp;
+            public (uint ClockId, long TimestampNs)? Time; // Null means the packet had no timestamp.
             public NameResolution NameResolution;
-            public ulong? TrackUuid;
-            public uint TrustedPacketSequenceId;
+            public ulong TrackUuid;
+            public bool IsTrackCounter; // The name, unit and multiplier come from the counter track.
+            public double CounterValue;
         }
 
-        private readonly InternedStringManager _internedStringManager = new();
-        private readonly ProcessThreadTracker _processThreadTracker = new();
-        private readonly PerfettoClockConverter _clockConverter = new();
-        private readonly PacketTimestampResolver _timestampResolver = new();
-        private readonly Dictionary<uint, Stack<string>> _sliceBeginNames = new();
+        private struct PendingSystracePoint
+        {
+            public (uint ClockId, long TimestampNs) Time;
+            public int Tid;
+            public SystracePoint Point;
+        }
+
+        // Identifies the track that a slice begin/end nests on.
+        private record struct SliceTrackKey(int Kind, ulong Id, long Extra, string Scope)
+        {
+            public static SliceTrackKey ForTrack(ulong trackUuid) => new(0, trackUuid, 0, null);
+            public static SliceTrackKey ForLegacyThread(int tid) => new(1, 0, tid, null);
+            public static SliceTrackKey ForLegacyAsync(ulong id, long localPid, string scope) => new(2, id, localPid, scope);
+        }
+
+        private readonly ClockTracker _clockTracker = new();
+        private readonly TrackTracker _trackTracker;
+        private readonly SystraceParser _systraceParser = new();
+        private readonly Dictionary<uint, PacketSequenceState> _sequenceStates = new();
+        private readonly Dictionary<SliceTrackKey, Stack<string>> _openSlices = new();
 
         // The resolved timestamp of the packet currently being processed.
-        private (BuiltinClock Clock, ulong Timestamp)? _currentPacketTimestamp;
+        private (uint ClockId, long TimestampNs)? _currentPacketTime;
+        private long? _earliestBootTimestampNs;
 
         private List<PendingRecord> _pendingRecords = new();
-        private List<FtraceEvent> _pendingFtracePrints = new();
+        private List<PendingSystracePoint> _pendingFtracePrints = new();
+
+        // Like trace_processor, ftrace data from before tracing started (left over in the kernel buffers from earlier
+        // sessions) is dropped, unless the config asks to preserve the ftrace buffer. Data from before all per-CPU buffers
+        // have valid data is also dropped, since slices could begin on one CPU and end on another whose data was lost.
+        private (uint ClockId, long TimestampNs)? _tracingStarted;
+        private bool _preserveFtraceBuffer;
+        private readonly Dictionary<uint, (uint ClockId, long TimestampNs)> _ftraceCpuDataStart = new();
 
         // Incremental release state. Positions are counts of the pending lists above (records, ftrace prints).
         // See TraceSorter in Perfetto's trace_processor: once at least two flushes have completed since the last release,
@@ -57,11 +78,10 @@ namespace InstantTraceViewer.Perfetto
         private int _flushesSinceRelease;
         private DateTime _latestTakenTimestamp = DateTime.MinValue;
 
-        // See ParseSystraceTracePoint in Perfetto's trace_processor for the known structure of the 'Buf' field.
-        private readonly Dictionary<(uint pid, int tid), Stack<string>> _ftracePrintStacks = new();
-
-        // In rare cases an FTrace end packet won't specify the pid so we have to look it up by last observed tid from a begin packet...
-        private readonly Dictionary<int /* tid */, int /* pid */> _ftraceBeginPidTracker = new();
+        public PerfettoPacketProcessor()
+        {
+            _trackTracker = new TrackTracker(_clockTracker);
+        }
 
         /// <summary>
         /// True once a "read buffers completed" service event has been seen, meaning incremental release is possible.
@@ -73,60 +93,142 @@ namespace InstantTraceViewer.Perfetto
         /// </summary>
         public int LateRecordCount { get; private set; }
 
+        /// <summary>
+        /// The number of packets skipped because they depended on incremental state that was lost along with dropped packets.
+        /// </summary>
+        public int SkippedPacketCount { get; private set; }
+
+        /// <summary>
+        /// The number of packets skipped because they couldn't be decoded.
+        /// </summary>
+        public int MalformedPacketCount { get; private set; }
+
+        public void OnMalformedPacket(Exception exception) => MalformedPacketCount++;
+
+        /// <summary>
+        /// The number of track events dropped because their track's parent hierarchy is invalid (e.g. a missing parent track).
+        /// </summary>
+        public int InvalidTrackEventCount { get; private set; }
+
         public void ProcessPacket(TracePacket packet)
         {
-            _processThreadTracker.ProcessPacket(packet);
-            _clockConverter.ProcessPacket(packet);
-
-            _currentPacketTimestamp = _timestampResolver.ProcessPacket(packet);
-            if (_currentPacketTimestamp is { Clock: BuiltinClock.Boottime } bootTimestamp)
+            if (packet.HasCompressedPackets)
             {
-                _clockConverter.ObserveBootTimestamp(bootTimestamp.Timestamp);
-            }
-
-            // Interned strings may be reset or overridden and so the interned string manager can't be precomputed.
-            // It must be used as it is consuming packets.
-            _internedStringManager.ProcessPacket(packet);
-
-            if (packet.ServiceEvent != null)
-            {
-                ProcessServiceEvent(packet.ServiceEvent);
-            }
-            else if (packet.SystemInfo != null)
-            {
-                AddMetadataRecord(packet, "SystemInfo", JsonFormatter.Format(packet.SystemInfo));
-            }
-            else if (packet.TraceConfig != null)
-            {
-                AddMetadataRecord(packet, "TraceConfig", JsonFormatter.Format(packet.TraceConfig));
-            }
-            else if (packet.ProcessTree != null)
-            {
-                // Handled by the ProcessThreadTracker
-            }
-            else if (packet.TrackEvent != null)
-            {
-                ProcessTrackEvent(packet);
-            }
-            else if (packet.AndroidLog != null)
-            {
-                ParseAndroidLogEvent(packet);
-            }
-            else if (packet.FtraceEvents != null)
-            {
-                // FTrace events may be out of order so they must be sorted before the Begin/End print messages can be matched.
-                foreach (var e in packet.FtraceEvents.Event)
+                // Zlib-compressed packets, encoded like a Trace message.
+                List<TracePacket> innerPackets;
+                try
                 {
-                    if (e.EventCase == FtraceEvent.EventOneofCase.Print && e.Print.HasBuf && e.HasPid && e.HasTimestamp)
-                    {
-                        _pendingFtracePrints.Add(e);
-                    }
+                    using var compressedStream = new MemoryStream(packet.CompressedPackets.ToByteArray());
+                    using var zlibStream = new ZLibStream(compressedStream, CompressionMode.Decompress);
+                    innerPackets = PerfettoTraceFile.ReadPackets(zlibStream, OnMalformedPacket).ToList();
                 }
+                catch (Exception ex) when (ex is InvalidDataException or InvalidProtocolBufferException)
+                {
+                    OnMalformedPacket(ex);
+                    return;
+                }
+
+                foreach (var innerPacket in innerPackets)
+                {
+                    ProcessPacket(innerPacket);
+                }
+                return;
             }
-            else if (packet.PerfSample != null)
+
+            PacketSequenceState sequenceState = GetSequenceState(packet.TrustedPacketSequenceId);
+            if (packet.IncrementalStateCleared || (packet.SequenceFlags & SeqIncrementalStateCleared) != 0)
             {
-                // Stack sampling ignored. Too noisy and not intended for a log viewer.
+                sequenceState.OnIncrementalStateCleared();
             }
+            else if (packet.PreviousPacketDropped)
+            {
+                sequenceState.OnPacketLoss();
+            }
+
+            // The order follows trace_processor's ProtoTraceReader: defaults always apply, interned data only while the
+            // sequence's incremental state is valid (it could otherwise be mixed with stale data), clocks always apply.
+            if (packet.TracePacketDefaults != null)
+            {
+                sequenceState.SetDefaults(packet.TracePacketDefaults);
+            }
+
+            if (packet.InternedData != null && sequenceState.IsIncrementalStateValid)
+            {
+                sequenceState.AddInternedData(packet.InternedData);
+            }
+
+            if (packet.ClockSnapshot != null)
+            {
+                _clockTracker.AddSnapshot(packet.ClockSnapshot);
+                sequenceState.AddClockSnapshot(packet.ClockSnapshot, _clockTracker);
+            }
+
+            // Skip packets that depend on incremental state (e.g. interned data) that may have been lost.
+            if ((packet.SequenceFlags & SeqNeedsIncrementalState) != 0 && !sequenceState.IsIncrementalStateValid)
+            {
+                SkippedPacketCount++;
+                return;
+            }
+
+            if (packet.ThreadDescriptor != null)
+            {
+                sequenceState.SetLegacyThreadDescriptor(packet.ThreadDescriptor);
+            }
+
+            _currentPacketTime = sequenceState.ResolveTimestamp(packet, _clockTracker);
+            if (_currentPacketTime is { ClockId: (uint)BuiltinClock.Boottime } bootTime && (!_earliestBootTimestampNs.HasValue || bootTime.TimestampNs < _earliestBootTimestampNs))
+            {
+                _earliestBootTimestampNs = bootTime.TimestampNs;
+            }
+
+            switch (packet.DataCase)
+            {
+                case TracePacket.DataOneofCase.ServiceEvent:
+                    if (packet.ServiceEvent.TracingStarted && _currentPacketTime.HasValue)
+                    {
+                        _tracingStarted = _currentPacketTime;
+                    }
+                    ProcessServiceEvent(packet.ServiceEvent);
+                    break;
+                case TracePacket.DataOneofCase.SystemInfo:
+                    AddMetadataRecord("SystemInfo", JsonFormatter.Format(packet.SystemInfo));
+                    break;
+                case TracePacket.DataOneofCase.TraceConfig:
+                    _preserveFtraceBuffer |= packet.TraceConfig.DataSources.Any(d => d.Config?.FtraceConfig?.PreserveFtraceBuffer == true);
+                    AddMetadataRecord("TraceConfig", JsonFormatter.Format(packet.TraceConfig));
+                    break;
+                case TracePacket.DataOneofCase.ProcessTree:
+                    _trackTracker.AddProcessTree(packet.ProcessTree, _currentPacketTime);
+                    break;
+                case TracePacket.DataOneofCase.TrackDescriptor:
+                    _trackTracker.AddTrackDescriptor(packet.TrackDescriptor, _currentPacketTime);
+                    break;
+                case TracePacket.DataOneofCase.ProcessDescriptor:
+                    _trackTracker.AddProcessDescriptor(packet.ProcessDescriptor, _currentPacketTime);
+                    break;
+                case TracePacket.DataOneofCase.ThreadDescriptor:
+                    _trackTracker.AddThreadDescriptor(packet.ThreadDescriptor, _currentPacketTime);
+                    break;
+                case TracePacket.DataOneofCase.TrackEvent:
+                    ProcessTrackEvent(packet.TrackEvent, sequenceState);
+                    break;
+                case TracePacket.DataOneofCase.AndroidLog:
+                    ProcessAndroidLog(packet.AndroidLog);
+                    break;
+                case TracePacket.DataOneofCase.FtraceEvents:
+                    ProcessFtraceBundle(packet.FtraceEvents);
+                    break;
+            }
+        }
+
+        private PacketSequenceState GetSequenceState(uint trustedPacketSequenceId)
+        {
+            if (!_sequenceStates.TryGetValue(trustedPacketSequenceId, out PacketSequenceState state))
+            {
+                state = new PacketSequenceState();
+                _sequenceStates.Add(trustedPacketSequenceId, state);
+            }
+            return state;
         }
 
         /// <summary>
@@ -166,7 +268,7 @@ namespace InstantTraceViewer.Perfetto
         private List<PerfettoRecord> TakeRecords((int Records, int FtracePrints) position, CancellationToken cancellationToken)
         {
             List<PendingRecord> pendingRecords = _pendingRecords.GetRange(0, position.Records);
-            List<FtraceEvent> pendingFtracePrints = _pendingFtracePrints.GetRange(0, position.FtracePrints);
+            List<PendingSystracePoint> pendingFtracePrints = _pendingFtracePrints.GetRange(0, position.FtracePrints);
             _pendingRecords.RemoveRange(0, position.Records);
             _pendingFtracePrints.RemoveRange(0, position.FtracePrints);
 
@@ -175,16 +277,30 @@ namespace InstantTraceViewer.Perfetto
             _releasedPosition = Subtract(_releasedPosition, position);
             _releaseCandidatePosition = Subtract(_releaseCandidatePosition, position);
 
-            ProcessFtracePrints(pendingRecords, pendingFtracePrints, cancellationToken);
+            ParseSystracePoints(pendingRecords, pendingFtracePrints, cancellationToken);
 
-            var records = new PerfettoRecord[pendingRecords.Count];
+            var records = new List<PerfettoRecord>(pendingRecords.Count);
             for (int i = 0; i < pendingRecords.Count; i++)
             {
-                records[i] = ResolvePendingRecord(pendingRecords[i]);
-                if (records[i].Timestamp < _latestTakenTimestamp)
+                if (i % 4096 == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                // Validated at take time since parent track descriptors may arrive after the event.
+                if (pendingRecords[i].NameResolution == NameResolution.Track && !_trackTracker.IsTrackHierarchyValid(pendingRecords[i].TrackUuid))
+                {
+                    InvalidTrackEventCount++;
+                    continue;
+                }
+
+                PerfettoRecord record = ResolvePendingRecord(pendingRecords[i]);
+                if (record.Timestamp < _latestTakenTimestamp)
                 {
                     LateRecordCount++;
                 }
+
+                records.Add(record);
             }
 
             // Stable sort so that records with equal timestamps stay in arrival order.
@@ -197,288 +313,548 @@ namespace InstantTraceViewer.Perfetto
             return sortedRecords;
         }
 
+        private DateTime ToDateTime((uint ClockId, long TimestampNs)? time)
+            => time.HasValue
+                ? _clockTracker.ToDateTime(time.Value.ClockId, time.Value.TimestampNs)
+                // Packets like SystemInfo and TraceConfig have no timestamp so they are shown with the earliest timestamp.
+                : _clockTracker.ToDateTime((uint)BuiltinClock.Boottime, _earliestBootTimestampNs ?? 0);
+
         private PerfettoRecord ResolvePendingRecord(in PendingRecord pendingRecord)
         {
             PerfettoRecord record = pendingRecord.Record;
-            record.Timestamp = pendingRecord.TimestampKind == TimestampKind.Earliest
-                ? _clockConverter.GetEarliestRealtimeDateTime()
-                : _clockConverter.ToRealtimeDateTime(pendingRecord.Clock, pendingRecord.RawTimestamp);
+            record.Timestamp = ToDateTime(pendingRecord.Time);
 
             if (pendingRecord.NameResolution == NameResolution.Track)
             {
-                ProcessThreadTracker.ThreadData threadData = _processThreadTracker.GetThreadData(pendingRecord.TrackUuid, pendingRecord.TrustedPacketSequenceId);
-                ProcessThreadTracker.ProcessData processData = _processThreadTracker.GetProcessData(pendingRecord.TrackUuid, pendingRecord.TrustedPacketSequenceId, threadData);
-                record.ProcessName = processData?.Name;
-                record.ThreadName = threadData?.Name;
-                record.Pid = processData?.Pid ?? threadData?.Pid ?? 0;
-                record.Tid = threadData?.Tid ?? 0;
+                TrackTracker.ResolvedTrack? track = _trackTracker.ResolveTrack(pendingRecord.TrackUuid);
+                if (track.HasValue)
+                {
+                    record.Pid = track.Value.Pid ?? record.Pid;
+                    record.Tid = track.Value.Tid ?? record.Tid;
+                }
+
+                if (pendingRecord.IsTrackCounter)
+                {
+                    ResolveTrackCounter(ref record, pendingRecord, track);
+                }
+                else if (track is { IsThreadTrack: false, TrackName: not null })
+                {
+                    // Slices on process-scoped or global tracks (e.g. async slices) are identified by their track's name.
+                    record.NamedValues = [new NamedValue("track", track.Value.TrackName), .. record.NamedValues ?? []];
+                }
             }
-            else if (pendingRecord.NameResolution == NameResolution.PidTid)
+
+            if (pendingRecord.NameResolution != NameResolution.None)
             {
-                record.ProcessName = _processThreadTracker.GetProcessDataByPid(record.Pid)?.Name;
-                record.ThreadName = _processThreadTracker.GetThreadDataByTid(record.Tid)?.Name;
+                if (record.Pid <= 0 && record.Tid > 0)
+                {
+                    record.Pid = _trackTracker.GetThreadPid(record.Tid, record.Timestamp) ?? record.Pid;
+                }
+
+                record.ProcessName = record.Pid > 0 ? _trackTracker.GetProcessName(record.Pid, record.Timestamp) : null;
+                record.ThreadName = record.Tid > 0 ? _trackTracker.GetThreadName(record.Tid, record.Timestamp) : null;
             }
 
             return record;
         }
 
-        private PendingRecord CreatePacketPendingRecord(TracePacket packet, PerfettoRecord record, NameResolution nameResolution)
-            => new PendingRecord
-            {
-                Record = record,
-                TimestampKind = _currentPacketTimestamp.HasValue ? TimestampKind.Clock : TimestampKind.Earliest,
-                Clock = _currentPacketTimestamp?.Clock ?? BuiltinClock.Boottime,
-                RawTimestamp = _currentPacketTimestamp?.Timestamp ?? 0,
-                NameResolution = nameResolution,
-                TrackUuid = packet.TrackEvent?.HasTrackUuid ?? false ? packet.TrackEvent.TrackUuid : null,
-                TrustedPacketSequenceId = packet.TrustedPacketSequenceId,
-            };
-
-        private void AddMetadataRecord(TracePacket packet, string name, string json)
+        private static void ResolveTrackCounter(ref PerfettoRecord record, in PendingRecord pendingRecord, TrackTracker.ResolvedTrack? track)
         {
-            PerfettoRecord record = new();
-            record.Source = Source.Metadata;
-            record.Name = name;
-            record.Priority = Priority.Info;
-            record.NamedValues = [new NamedValue { Name = null, Value = json }];
-            _pendingRecords.Add(CreatePacketPendingRecord(packet, record, NameResolution.None));
-        }
-
-        private void ProcessFtracePrints(List<PendingRecord> pendingRecords, List<FtraceEvent> ftracePrints, CancellationToken cancellationToken)
-        {
-            void AddRecord(FtraceEvent evt, string name, int pid, Category category)
+            CounterDescriptor counter = track?.Counter;
+            double value = pendingRecord.CounterValue;
+            if (counter?.HasUnitMultiplier == true && counter.UnitMultiplier != 0)
             {
-                PerfettoRecord record = new();
-                record.Source = Source.FTrace;
-                record.Name = name;
-                record.Pid = pid;
-                record.Tid = (int)evt.Pid /* kernel pid appears to be tid... */;
-                record.Category = category;
-                record.Priority = Priority.Info;
-                pendingRecords.Add(new PendingRecord
-                {
-                    Record = record,
-                    TimestampKind = TimestampKind.Clock,
-                    Clock = BuiltinClock.Boottime,
-                    RawTimestamp = evt.Timestamp,
-                    NameResolution = NameResolution.PidTid,
-                });
+                value *= counter.UnitMultiplier;
             }
 
-            // FTrace events may be out of order so they must be sorted first in order to process the Begin/End print messages correctly...
-            foreach (var e in ftracePrints.OrderBy(e => e.Timestamp))
+            string unit = counter == null ? null
+                : !string.IsNullOrEmpty(counter.UnitName) ? counter.UnitName
+                : (counter.HasUnit ? counter.Unit : counter.Type switch
+                {
+                    CounterDescriptor.Types.BuiltinCounterType.CounterThreadTimeNs => CounterDescriptor.Types.Unit.TimeNs,
+                    CounterDescriptor.Types.BuiltinCounterType.CounterThreadInstructionCount => CounterDescriptor.Types.Unit.Count,
+                    _ => CounterDescriptor.Types.Unit.Unspecified,
+                }) switch
+                {
+                    CounterDescriptor.Types.Unit.TimeNs => "ns",
+                    CounterDescriptor.Types.Unit.SizeBytes => "bytes",
+                    _ => null,
+                };
+
+            record.Name = track?.TrackName
+                ?? (counter?.Type switch
+                {
+                    CounterDescriptor.Types.BuiltinCounterType.CounterThreadTimeNs => "thread_time",
+                    CounterDescriptor.Types.BuiltinCounterType.CounterThreadInstructionCount => "thread_instruction_count",
+                    _ => $"Counter {pendingRecord.TrackUuid}",
+                });
+
+            List<NamedValue> namedValues = [new NamedValue("value", value)];
+            if (unit != null)
+            {
+                namedValues.Add(new NamedValue("unit", unit));
+            }
+            record.NamedValues = [.. namedValues, .. record.NamedValues ?? []];
+
+            // Counter values don't carry categories; the counter's descriptor does.
+            if (record.Category == null && counter?.Categories.Count > 0)
+            {
+                record.Category = string.Join(",", counter.Categories);
+            }
+        }
+
+        private void AddPendingRecord(PerfettoRecord record, NameResolution nameResolution = NameResolution.None, ulong trackUuid = 0, (uint ClockId, long TimestampNs)? time = null)
+        {
+            _pendingRecords.Add(new PendingRecord
+            {
+                Record = record,
+                Time = time ?? _currentPacketTime,
+                NameResolution = nameResolution,
+                TrackUuid = trackUuid,
+            });
+        }
+
+        private void AddMetadataRecord(string name, string json)
+        {
+            AddPendingRecord(new PerfettoRecord
+            {
+                Source = Source.Metadata,
+                Name = name,
+                Priority = Priority.Info,
+                NamedValues = [new NamedValue(null, json)],
+            });
+        }
+
+        private void ProcessFtraceBundle(FtraceEventBundle bundle)
+        {
+            // Event timestamps are in the ftrace clock, which is boottime unless the bundle says otherwise.
+            uint clockId = (uint)BuiltinClock.Boottime;
+            long offsetNs = 0;
+            if (bundle.FtraceClock == FtraceClock.MonoRaw)
+            {
+                clockId = (uint)BuiltinClock.MonotonicRaw;
+            }
+            else if (bundle.FtraceClock != FtraceClock.Unspecified && bundle.HasFtraceTimestamp && bundle.HasBootTimestamp)
+            {
+                // The "global" and "local" clocks don't match any clock_gettime domain, so the bundle includes a sample of
+                // both the ftrace clock and boottime taken at the same instant.
+                offsetNs = bundle.BootTimestamp - bundle.FtraceTimestamp;
+            }
+
+            // The first bundle of each CPU says from when that CPU's data is complete (perfetto v44+).
+            if (!_ftraceCpuDataStart.ContainsKey(bundle.Cpu) && (bundle.HasPreviousBundleEndTimestamp || bundle.HasLastReadEventTimestamp))
+            {
+                ulong dataStart = bundle.HasPreviousBundleEndTimestamp ? bundle.PreviousBundleEndTimestamp : bundle.LastReadEventTimestamp;
+                _ftraceCpuDataStart[bundle.Cpu] = (clockId, (long)dataStart + offsetNs);
+            }
+
+            foreach (var e in bundle.Event)
+            {
+                if (!e.HasTimestamp)
+                {
+                    continue;
+                }
+
+                var time = (clockId, (long)e.Timestamp + offsetNs);
+                int tid = (int)e.Pid; // The kernel's pid is the thread id.
+
+                // Systrace slices must be matched in timestamp order, which isn't guaranteed across bundles, so they are
+                // parsed when records are taken. Kernel drivers emit systrace-style events through dedicated events,
+                // which trace_processor parses like trace_marker writes.
+                SystracePoint? point = e.EventCase switch
+                {
+                    FtraceEvent.EventOneofCase.Print when e.Print.HasBuf => SystraceParser.ParsePrint(e.Print.Buf),
+                    FtraceEvent.EventOneofCase.Zero => ParseZeroEvent(e.Zero),
+                    FtraceEvent.EventOneofCase.TracingMarkWrite when e.TracingMarkWrite.HasTraceBegin =>
+                        KernelSystracePoint('\0', e.TracingMarkWrite.TraceBegin != 0, e.TracingMarkWrite.TraceName, e.TracingMarkWrite.Pid, 0),
+                    FtraceEvent.EventOneofCase.SdeTracingMarkWrite when e.SdeTracingMarkWrite.HasTraceType || e.SdeTracingMarkWrite.HasTraceBegin =>
+                        KernelSystracePoint((char)e.SdeTracingMarkWrite.TraceType, e.SdeTracingMarkWrite.TraceBegin != 0, e.SdeTracingMarkWrite.TraceName, e.SdeTracingMarkWrite.Pid, e.SdeTracingMarkWrite.Value),
+                    FtraceEvent.EventOneofCase.SamsungTracingMarkWrite when e.SamsungTracingMarkWrite.HasTraceType =>
+                        KernelSystracePoint((char)e.SamsungTracingMarkWrite.TraceType, false, e.SamsungTracingMarkWrite.TraceName, e.SamsungTracingMarkWrite.Pid, e.SamsungTracingMarkWrite.Value),
+                    // Drivers using this event may pretend the thread is in a different process, so the tgid is only trusted for counters.
+                    FtraceEvent.EventOneofCase.DpuTracingMarkWrite when e.DpuTracingMarkWrite.Type != 0 =>
+                        KernelSystracePoint((char)e.DpuTracingMarkWrite.Type, false, e.DpuTracingMarkWrite.Name, e.DpuTracingMarkWrite.Type == 'C' ? e.DpuTracingMarkWrite.Pid : 0, e.DpuTracingMarkWrite.Value),
+                    FtraceEvent.EventOneofCase.G2DTracingMarkWrite when e.G2DTracingMarkWrite.Type != 0 =>
+                        KernelSystracePoint((char)e.G2DTracingMarkWrite.Type, false, e.G2DTracingMarkWrite.Name, e.G2DTracingMarkWrite.Pid, e.G2DTracingMarkWrite.Value),
+                    FtraceEvent.EventOneofCase.MaliTracingMarkWrite when e.MaliTracingMarkWrite.Type != 0 =>
+                        KernelSystracePoint((char)e.MaliTracingMarkWrite.Type, false, e.MaliTracingMarkWrite.Name, e.MaliTracingMarkWrite.Pid, e.MaliTracingMarkWrite.Value),
+                    FtraceEvent.EventOneofCase.LwisTracingMarkWrite when e.LwisTracingMarkWrite.Type != 0 =>
+                        KernelSystracePoint((char)e.LwisTracingMarkWrite.Type, false, e.LwisTracingMarkWrite.FuncName, e.LwisTracingMarkWrite.Pid, e.LwisTracingMarkWrite.Value),
+                    FtraceEvent.EventOneofCase.PanelWriteGeneric when e.PanelWriteGeneric.Type != 0 =>
+                        KernelSystracePoint((char)e.PanelWriteGeneric.Type, false, e.PanelWriteGeneric.Name, e.PanelWriteGeneric.Pid, e.PanelWriteGeneric.Value),
+                    _ => null,
+                };
+
+                if (point.HasValue && e.HasPid)
+                {
+                    _pendingFtracePrints.Add(new PendingSystracePoint { Time = time, Tid = tid, Point = point.Value });
+                }
+                else if (e.EventCase == FtraceEvent.EventOneofCase.TaskNewtask)
+                {
+                    _trackTracker.AddThread(e.TaskNewtask.Pid, 0, e.TaskNewtask.Comm, time);
+                }
+                else if (e.EventCase == FtraceEvent.EventOneofCase.TaskRename)
+                {
+                    _trackTracker.AddThread(e.TaskRename.Pid, 0, e.TaskRename.Newcomm, time);
+                }
+            }
+        }
+
+        // The flag values are defined by the msm-google kernel.
+        private static SystracePoint? ParseZeroEvent(ZeroFtraceEvent zero)
+        {
+            char phase = (zero.Flag & 1) != 0 ? 'B' : (zero.Flag & 2) != 0 ? 'E' : (zero.Flag & 4) != 0 ? 'C' : '\0';
+            return phase == '\0' ? null : new SystracePoint(phase, zero.Pid, zero.Name, zero.Value, null);
+        }
+
+        // Some versions of these events use trace_type (B/E/C/I), others only the trace_begin boolean.
+        private static SystracePoint? KernelSystracePoint(char traceType, bool traceBegin, string name, int tgid, long value)
+        {
+            char phase = traceType == '\0' ? (traceBegin ? 'B' : 'E') : traceType;
+            return phase is 'B' or 'E' or 'C' or 'I' ? new SystracePoint(phase, tgid, name, value, null) : null;
+        }
+
+        private void ParseSystracePoints(List<PendingRecord> pendingRecords, List<PendingSystracePoint> points, CancellationToken cancellationToken)
+        {
+            DateTime dropBefore = DateTime.MinValue;
+            if (_tracingStarted.HasValue && !_preserveFtraceBuffer)
+            {
+                dropBefore = ToDateTime(_tracingStarted);
+            }
+            foreach (var dataStart in _ftraceCpuDataStart.Values)
+            {
+                DateTime cpuDataStart = ToDateTime(dataStart);
+                if (cpuDataStart > dropBefore)
+                {
+                    dropBefore = cpuDataStart;
+                }
+            }
+
+            foreach (var (pending, time) in points
+                .Select(p => (Pending: p, Time: ToDateTime(p.Time)))
+                .Where(p => p.Time >= dropBefore)
+                .OrderBy(p => p.Time))
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                string buf = e.Print.Buf.TrimEnd('\n');
-                if (buf.StartsWith("B|")) // Begin
+                if (_systraceParser.TryCreateRecord(pending.Point, pending.Tid, out PerfettoRecord record))
                 {
-                    int nameIndex = buf.IndexOf('|', 2);
-                    if (nameIndex != -1 && nameIndex < buf.Length - 1 && int.TryParse(buf[2..nameIndex], out int pid))
-                    {
-                        string name = buf[(nameIndex + 1)..];
-
-                        Stack<string> printStack;
-                        if (!_ftracePrintStacks.TryGetValue((e.Pid, pid), out printStack))
-                        {
-                            printStack = new Stack<string>();
-                            _ftracePrintStacks.Add((e.Pid, pid), printStack);
-                        }
-
-                        AddRecord(e, name, pid, Category.Begin);
-
-                        printStack.Push(name);
-                        _ftraceBeginPidTracker[(int)e.Pid /* kernel pid is tid */] = pid;
-                    }
-                }
-                else if (buf.StartsWith("E|")) // End
-                {
-                    int pid;
-                    if (int.TryParse(buf[2..], out pid) || _ftraceBeginPidTracker.TryGetValue((int)e.Pid, out pid))
-                    {
-                        // Must protect against getting an End without a matching Begin.
-                        if (_ftracePrintStacks.TryGetValue((e.Pid, pid), out Stack<string> printStack) && printStack.TryPop(out string name))
-                        {
-                            AddRecord(e, name, pid, Category.End);
-                        }
-                    }
-                }
-                else if (buf.StartsWith("I")) // Instant
-                {
-                    int nameIndex = buf.IndexOf('|', 2);
-                    if (nameIndex != -1 && nameIndex < buf.Length - 1 && int.TryParse(buf[2..nameIndex], out int pid))
-                    {
-                        string name = buf[(nameIndex + 1)..];
-                        AddRecord(e, name, pid, Category.None);
-                    }
+                    pendingRecords.Add(new PendingRecord { Record = record, Time = pending.Time, NameResolution = NameResolution.PidTid });
                 }
             }
         }
 
-        private void ProcessTrackEvent(TracePacket packet)
+        private void ProcessTrackEvent(TrackEvent trackEvent, PacketSequenceState sequenceState)
         {
-            // Use the provided non-interned name if available.
-            string name = string.Empty;
-            if (packet.TrackEvent.NameFieldCase == TrackEvent.NameFieldOneofCase.NameIid)
+            TrackEvent.Types.LegacyEvent legacyEvent = trackEvent.LegacyEvent;
+            if (trackEvent.Type == TrackEvent.Types.Type.Unspecified && legacyEvent?.HasPhase != true)
             {
-                name = _internedStringManager.GetInternedEventName(packet, packet.TrackEvent.NameIid);
-            }
-            else if (packet.TrackEvent.NameFieldCase == TrackEvent.NameFieldOneofCase.Name)
-            {
-                name = packet.TrackEvent.Name;
+                return; // Invalid, like trace_processor treats it.
             }
 
-            // Later versions of Perfetto do not store the event name with the SliceEnd. Instead if must be inferred using a stack.
-            // TODO: Handle packet.SequenceFlags & SEQ_INCREMENTAL_STATE_CLEARED?
+            TrackEventDefaults defaults = sequenceState.Defaults?.TrackEventDefaults;
+            ulong? trackUuid = trackEvent.HasTrackUuid ? trackEvent.TrackUuid
+                : defaults?.HasTrackUuid == true ? defaults.TrackUuid
+                : null;
 
-            if (!string.IsNullOrEmpty(name) && packet.TrackEvent.Type == TrackEvent.Types.Type.SliceBegin)
-            {
-                Stack<string> nameStack = null;
-                if (_sliceBeginNames.TryGetValue(packet.TrustedPacketSequenceId, out nameStack))
-                {
-                    nameStack.Push(name);
-                }
-                else
-                {
-                    nameStack = new Stack<string>(new[] { name });
-                    _sliceBeginNames.Add(packet.TrustedPacketSequenceId, nameStack);
-                }
-            }
-            else if (string.IsNullOrEmpty(name) && packet.TrackEvent.Type == TrackEvent.Types.Type.SliceEnd)
-            {
-                Stack<string> nameStack = null;
-                if (_sliceBeginNames.TryGetValue(packet.TrustedPacketSequenceId, out nameStack) && nameStack.Count > 0)
-                {
-                    name = nameStack.Pop();
-                }
-                else
-                {
-                    name = "!!!MatchingSliceBeginMissing!!!";
-                }
-            }
-
-            // See https://github.com/google/perfetto/blob/21753a5bd0877d6b7aac4bea0b593d3f8e55cfef/src/trace_processor/util/debug_annotation_parser.cc
-            List<NamedValue> namedValues = new();
-            foreach (var debugAnnotation in packet.TrackEvent.DebugAnnotations)
-            {
-                string debugAnnotationName = string.Empty;
-                if (debugAnnotation.HasNameIid && debugAnnotation.NameFieldCase == DebugAnnotation.NameFieldOneofCase.NameIid)
-                {
-                    debugAnnotationName = _internedStringManager.GetInternedDebugAnnotationName(packet, debugAnnotation.NameIid);
-                }
-                else if (debugAnnotation.HasName)
-                {
-                    debugAnnotationName = debugAnnotation.Name;
-                }
-                else
-                {
-                    debugAnnotationName = "???";
-                }
-
-                var debugAnnotationValue = GetDebugAnnotationStringValue(debugAnnotation);
-                namedValues.Add(new NamedValue(debugAnnotationName, debugAnnotationValue));
-            }
+            // Deprecated producers associate events without a track with the sequence's ThreadDescriptor.
+            ThreadDescriptor legacyThread = trackUuid == null ? sequenceState.LegacyThreadDescriptor : null;
 
             PerfettoRecord record = new();
-            record.Name = name;
             record.Source = Source.TrackEvent;
-            record.Category = packet.TrackEvent.Type switch
+            record.Name = trackEvent.NameFieldCase switch
             {
-                TrackEvent.Types.Type.SliceBegin => Category.Begin,
-                TrackEvent.Types.Type.SliceEnd => Category.End,
-                _ => Category.None,
+                TrackEvent.NameFieldOneofCase.NameIid => sequenceState.GetEventName(trackEvent.NameIid),
+                TrackEvent.NameFieldOneofCase.Name => trackEvent.Name,
+                _ => legacyEvent?.HasNameIid == true ? sequenceState.GetEventName(legacyEvent.NameIid) : string.Empty,
             };
-            record.Priority = record.Category == Category.None ? Priority.Info : Priority.Verbose;
+            record.Category = GetCategory(trackEvent, sequenceState);
+            record.Pid = legacyThread?.Pid ?? 0;
+            record.Tid = legacyThread?.Tid ?? 0;
+
+            NameResolution nameResolution = trackUuid.HasValue ? NameResolution.Track : legacyThread != null ? NameResolution.PidTid : NameResolution.None;
+            if (legacyEvent != null && (legacyEvent.HasPidOverride || legacyEvent.HasTidOverride))
+            {
+                record.Pid = legacyEvent.HasPidOverride ? legacyEvent.PidOverride : record.Pid;
+                record.Tid = legacyEvent.HasTidOverride ? legacyEvent.TidOverride : record.Tid;
+                nameResolution = NameResolution.PidTid;
+            }
+
+            SliceTrackKey sliceTrack = trackUuid.HasValue ? SliceTrackKey.ForTrack(trackUuid.Value)
+                : legacyThread != null ? SliceTrackKey.ForLegacyThread(legacyThread.Tid)
+                : SliceTrackKey.ForTrack(0); // The implicit trace-global track.
+
+            // Like trace_processor, extra counter values are recorded before the event itself, so they are kept even if the
+            // event is dropped (e.g. a slice end without a begin).
+            AddExtraCounterRecords(trackEvent, defaults, record, sequenceState);
+
+            if (trackEvent.Type == TrackEvent.Types.Type.Counter)
+            {
+                if (trackEvent.CounterValueFieldCase != TrackEvent.CounterValueFieldOneofCase.None && trackUuid.HasValue)
+                {
+                    double value = trackEvent.CounterValueFieldCase == TrackEvent.CounterValueFieldOneofCase.CounterValue ? trackEvent.CounterValue : trackEvent.DoubleCounterValue;
+                    AddTrackCounterRecord(record, trackUuid.Value, value, sequenceState);
+                }
+                return;
+            }
+
+            bool isCompleteEvent = false;
+            EventType? eventType = trackEvent.Type switch
+            {
+                TrackEvent.Types.Type.SliceBegin => EventType.Begin,
+                TrackEvent.Types.Type.SliceEnd => EventType.End,
+                TrackEvent.Types.Type.Instant => EventType.None,
+                _ => GetLegacyEventType(legacyEvent, out isCompleteEvent),
+            };
+            if (eventType == null)
+            {
+                if (legacyEvent?.Phase == 'M')
+                {
+                    ApplyLegacyMetadataEvent(record, trackEvent, trackUuid, sequenceState);
+                }
+                return;
+            }
+            record.Type = eventType.Value;
+
+            // Legacy async events nest on a track identified by their id rather than the event's track.
+            if (legacyEvent != null && legacyEvent.IdCase != TrackEvent.Types.LegacyEvent.IdOneofCase.None && (record.Type != EventType.None || isCompleteEvent))
+            {
+                ulong id = legacyEvent.IdCase switch
+                {
+                    TrackEvent.Types.LegacyEvent.IdOneofCase.UnscopedId => legacyEvent.UnscopedId,
+                    TrackEvent.Types.LegacyEvent.IdOneofCase.LocalId => legacyEvent.LocalId,
+                    _ => legacyEvent.GlobalId,
+                };
+                sliceTrack = SliceTrackKey.ForLegacyAsync(id, legacyEvent.IdCase == TrackEvent.Types.LegacyEvent.IdOneofCase.LocalId ? record.Pid : 0, legacyEvent.IdScope);
+            }
+
+            // Slice ends usually don't repeat the name, so it comes from the matching begin on the same track.
+            if (record.Type == EventType.Begin)
+            {
+                if (!_openSlices.TryGetValue(sliceTrack, out var stack))
+                {
+                    stack = new Stack<string>();
+                    _openSlices.Add(sliceTrack, stack);
+                }
+                stack.Push(record.Name);
+            }
+            else if (record.Type == EventType.End)
+            {
+                if (!_openSlices.TryGetValue(sliceTrack, out var stack) || !stack.TryPop(out string beginName))
+                {
+                    // Like trace_processor, ignore ends without a begin (e.g. the begin was before the trace started).
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(record.Name))
+                {
+                    record.Name = beginName;
+                }
+            }
+
+            List<NamedValue> namedValues = new();
+            record.Priority = record.Type == EventType.None ? Priority.Info : Priority.Verbose;
+            if (trackEvent.LogMessage != null)
+            {
+                AddLogMessage(ref record, namedValues, trackEvent.LogMessage, sequenceState);
+            }
+
+            foreach (var debugAnnotation in trackEvent.DebugAnnotations)
+            {
+                namedValues.Add(new NamedValue(DebugAnnotationFormatter.GetName(debugAnnotation, sequenceState), DebugAnnotationFormatter.GetValue(debugAnnotation, sequenceState)));
+            }
+
+            SourceLocation sourceLocation = trackEvent.SourceLocationFieldCase switch
+            {
+                TrackEvent.SourceLocationFieldOneofCase.SourceLocation => trackEvent.SourceLocation,
+                TrackEvent.SourceLocationFieldOneofCase.SourceLocationIid => sequenceState.GetSourceLocation(trackEvent.SourceLocationIid),
+                _ => null,
+            };
+            if (sourceLocation != null)
+            {
+                namedValues.Add(new NamedValue("source", FormatSourceLocation(sourceLocation)));
+            }
+
+#pragma warning disable CS0612 // Older producers use the deprecated flow id fields.
+            ulong[] flowIds = [.. trackEvent.FlowIds, .. trackEvent.FlowIdsOld];
+            if (flowIds.Length > 0)
+            {
+                namedValues.Add(new NamedValue("flow", flowIds));
+            }
+
+            ulong[] terminatingFlowIds = [.. trackEvent.TerminatingFlowIds, .. trackEvent.TerminatingFlowIdsOld];
+#pragma warning restore CS0612
+            if (terminatingFlowIds.Length > 0)
+            {
+                namedValues.Add(new NamedValue("terminating_flow", terminatingFlowIds));
+            }
+
             record.NamedValues = namedValues.ToArray();
-            _pendingRecords.Add(CreatePacketPendingRecord(packet, record, NameResolution.Track));
+
+            ulong recordTrackUuid = trackUuid ?? 0;
+            if (isCompleteEvent)
+            {
+                // A legacy complete ('X') event is a begin with a duration.
+                record.Type = EventType.Begin;
+                AddPendingRecord(record, nameResolution, recordTrackUuid);
+                if (_currentPacketTime.HasValue)
+                {
+                    PerfettoRecord endRecord = record;
+                    endRecord.Type = EventType.End;
+                    AddPendingRecord(endRecord, nameResolution, recordTrackUuid,
+                        (_currentPacketTime.Value.ClockId, _currentPacketTime.Value.TimestampNs + legacyEvent.DurationUs * 1000));
+                }
+            }
+            else
+            {
+                AddPendingRecord(record, nameResolution, recordTrackUuid);
+            }
         }
 
-        // See DebugAnnotationParser::ParseDebugAnnotationValue
-        private static string GetDebugAnnotationStringValue(DebugAnnotation debugAnnotation)
+        // Legacy metadata ('M') events carry process and thread names rather than being shown.
+        private void ApplyLegacyMetadataEvent(PerfettoRecord record, TrackEvent trackEvent, ulong? trackUuid, PacketSequenceState sequenceState)
         {
-            switch (debugAnnotation.ValueCase)
+            DebugAnnotation annotation = trackEvent.DebugAnnotations.FirstOrDefault();
+            string value = annotation?.ValueCase == DebugAnnotation.ValueOneofCase.StringValue ? annotation.StringValue : null;
+            if (string.IsNullOrEmpty(value))
             {
-                case DebugAnnotation.ValueOneofCase.None:
-                    return string.Empty;
-                case DebugAnnotation.ValueOneofCase.BoolValue:
-                    return debugAnnotation.BoolValue.ToString();
-                case DebugAnnotation.ValueOneofCase.UintValue:
-                    return debugAnnotation.UintValue.ToString();
-                case DebugAnnotation.ValueOneofCase.IntValue:
-                    return debugAnnotation.IntValue.ToString();
-                case DebugAnnotation.ValueOneofCase.DoubleValue:
-                    return debugAnnotation.DoubleValue.ToString();
-                case DebugAnnotation.ValueOneofCase.StringValue:
-                    return debugAnnotation.StringValue;
-                case DebugAnnotation.ValueOneofCase.PointerValue:
-                    return debugAnnotation.PointerValue.ToString("X");
-                case DebugAnnotation.ValueOneofCase.NestedValue:
-                    // This annotation type is marked as deprecated.
-                    return GetDebugAnnotationNestedValueStringValue(debugAnnotation.NestedValue);
-                case DebugAnnotation.ValueOneofCase.LegacyJsonValue:
-                    return debugAnnotation.LegacyJsonValue;
+                return;
             }
 
-            if ((debugAnnotation.ArrayValues?.Count ?? 0) > 0)
+            if (trackUuid.HasValue && _trackTracker.ResolveTrack(trackUuid.Value) is TrackTracker.ResolvedTrack track)
             {
-                // TODO: Is this right? Do I just ignore the Values on this annotation? Why isn't this one of the "ValueCase"?
-                return $"[{string.Join(", ", debugAnnotation.ArrayValues.Select(a => GetDebugAnnotationStringValue(a)))}]";
+                record.Pid = track.Pid ?? record.Pid;
+                record.Tid = track.Tid ?? record.Tid;
             }
 
-            if (debugAnnotation.DictEntries != null)
+            if (record.Name == "thread_name" && record.Tid > 0)
             {
-                return "<UNSUPPORTED DICTIONARY>";
-                // TODO: Do I just ignore the Values on this annotation? Why isn't this one of the "ValueCase"?
-                // TODO: Implement me.
+                _trackTracker.AddThread(record.Tid, record.Pid, value, _currentPacketTime);
             }
-
-            return string.Empty;
+            else if (record.Name == "process_name" && record.Pid > 0)
+            {
+                _trackTracker.AddProcess(record.Pid, value, _currentPacketTime);
+            }
         }
 
-        private static string GetDebugAnnotationNestedValueStringValue(DebugAnnotation.Types.NestedValue nestedValue)
+        // Thread time, instruction counts, etc. can be attached to slice events as values for counter tracks.
+        private void AddExtraCounterRecords(TrackEvent trackEvent, TrackEventDefaults defaults, PerfettoRecord eventRecord, PacketSequenceState sequenceState)
         {
-            if (nestedValue.HasIntValue)
+            var counterRecord = new PerfettoRecord { Source = Source.TrackEvent, Pid = eventRecord.Pid, Tid = eventRecord.Tid };
+
+            IList<ulong> trackUuids = trackEvent.ExtraCounterTrackUuids.Count > 0 ? trackEvent.ExtraCounterTrackUuids : defaults?.ExtraCounterTrackUuids ?? (IList<ulong>)[];
+            for (int i = 0; i < trackEvent.ExtraCounterValues.Count && i < trackUuids.Count; i++)
             {
-                return nestedValue.IntValue.ToString();
-            }
-            else if (nestedValue.HasBoolValue)
-            {
-                return nestedValue.BoolValue.ToString();
-            }
-            else if (nestedValue.HasDoubleValue)
-            {
-                return nestedValue.DoubleValue.ToString();
-            }
-            else if (nestedValue.HasStringValue)
-            {
-                return nestedValue.StringValue;
-            }
-            // nestedValue.NestedType is unspecified when the NestedValue contains array data so it is ignored.
-            else if (nestedValue.ArrayValues?.Count > 0)
-            {
-                return $"[{string.Join(", ", nestedValue.ArrayValues.Select(av => GetDebugAnnotationNestedValueStringValue(av)))}]";
-            }
-            else if (nestedValue.DictKeys?.Count > 0)
-            {
-                System.Diagnostics.Debug.Assert(nestedValue.DictKeys.Count == nestedValue.DictValues.Count);
-                return $"[{string.Join(", ", nestedValue.DictKeys.Select((dk, i) => $"{dk}={GetDebugAnnotationNestedValueStringValue(nestedValue.DictValues[i])}"))}]";
+                AddTrackCounterRecord(counterRecord, trackUuids[i], trackEvent.ExtraCounterValues[i], sequenceState);
             }
 
-            return "UNSPECIFIED NESTED VALUE TYPE";
+            trackUuids = trackEvent.ExtraDoubleCounterTrackUuids.Count > 0 ? trackEvent.ExtraDoubleCounterTrackUuids : defaults?.ExtraDoubleCounterTrackUuids ?? (IList<ulong>)[];
+            for (int i = 0; i < trackEvent.ExtraDoubleCounterValues.Count && i < trackUuids.Count; i++)
+            {
+                AddTrackCounterRecord(counterRecord, trackUuids[i], trackEvent.ExtraDoubleCounterValues[i], sequenceState);
+            }
         }
 
-        private void ParseAndroidLogEvent(TracePacket packet)
+        private void AddTrackCounterRecord(PerfettoRecord record, ulong trackUuid, double value, PacketSequenceState sequenceState)
         {
-            foreach (var evt in packet.AndroidLog.Events)
+            // Incremental counters must be accumulated in arrival order. Their descriptor is emitted on the same sequence
+            // before any values, so it is known at this point.
+            if (_trackTracker.TryGetCounterDescriptor(trackUuid, out CounterDescriptor counter) && counter.IsIncremental)
             {
-                var pid = evt.HasPid ? evt.Pid : 0;
-                var tid = evt.HasTid ? evt.Tid : 0;
+                value = sequenceState.AccumulateIncrementalCounter(trackUuid, value);
+            }
 
+            record.Type = EventType.Counter;
+            record.Priority = Priority.Verbose;
+            _pendingRecords.Add(new PendingRecord
+            {
+                Record = record,
+                Time = _currentPacketTime,
+                NameResolution = NameResolution.Track,
+                TrackUuid = trackUuid,
+                IsTrackCounter = true,
+                CounterValue = value,
+            });
+        }
+
+        // Returns null for phases that trace_processor doesn't import as slices (e.g. metadata, flow v1 and counters, which
+        // it only keeps in its raw table).
+        private static EventType? GetLegacyEventType(TrackEvent.Types.LegacyEvent legacyEvent, out bool isCompleteEvent)
+        {
+            isCompleteEvent = false;
+            switch ((char)legacyEvent.Phase)
+            {
+                case 'B': // Begin
+                case 'b': // Nestable async begin
+                case 'S': // Async begin
+                    return EventType.Begin;
+                case 'E': // End
+                case 'e': // Nestable async end
+                case 'F': // Async end
+                    return EventType.End;
+                case 'X': // Complete
+                    isCompleteEvent = true;
+                    return EventType.None;
+                case 'I': // Instant
+                case 'i':
+                case 'R': // Mark
+                case 'n': // Nestable async instant
+                case 'T': // Async step, shown as an instant like trace_processor does.
+                case 'p':
+                    return EventType.None;
+                default:
+                    return null;
+            }
+        }
+
+        // Like trace_processor, interned categories come first and unknown ones are shown as "unknown(iid)".
+        private static string GetCategory(TrackEvent trackEvent, PacketSequenceState sequenceState)
+        {
+            if (trackEvent.Categories.Count == 0 && trackEvent.CategoryIids.Count == 0)
+            {
+                return null;
+            }
+
+            return string.Join(",", trackEvent.CategoryIids.Select(sequenceState.GetEventCategory).Concat(trackEvent.Categories));
+        }
+
+        private static void AddLogMessage(ref PerfettoRecord record, List<NamedValue> namedValues, LogMessage logMessage, PacketSequenceState sequenceState)
+        {
+            record.Priority = logMessage.Prio switch
+            {
+                LogMessage.Types.Priority.PrioVerbose => Priority.Verbose,
+                LogMessage.Types.Priority.PrioDebug => Priority.Debug,
+                LogMessage.Types.Priority.PrioWarn => Priority.Warning,
+                LogMessage.Types.Priority.PrioError => Priority.Error,
+                LogMessage.Types.Priority.PrioFatal => Priority.Fatal,
+                _ => Priority.Info,
+            };
+
+            if (logMessage.HasBodyIid)
+            {
+                namedValues.Add(new NamedValue(null, sequenceState.GetLogMessageBody(logMessage.BodyIid)));
+            }
+
+            if (logMessage.HasSourceLocationIid && sequenceState.GetSourceLocation(logMessage.SourceLocationIid) is SourceLocation sourceLocation)
+            {
+                namedValues.Add(new NamedValue("source", FormatSourceLocation(sourceLocation)));
+            }
+        }
+
+        private static string FormatSourceLocation(SourceLocation sourceLocation)
+        {
+            string location = sourceLocation.HasLineNumber ? $"{sourceLocation.FileName}:{sourceLocation.LineNumber}" : sourceLocation.FileName;
+            return string.IsNullOrEmpty(sourceLocation.FunctionName) ? location : $"{sourceLocation.FunctionName} ({location})";
+        }
+
+        private void ProcessAndroidLog(AndroidLogPacket androidLog)
+        {
+            foreach (var evt in androidLog.Events)
+            {
                 PerfettoRecord record = new();
                 record.Name = evt.HasTag ? evt.Tag : string.Empty;
                 record.Source = evt.LogId switch
                 {
-                    AndroidLogId.LidDefault => Source.LogcatDefault,
                     AndroidLogId.LidRadio => Source.LogcatRadio,
                     AndroidLogId.LidEvents => Source.LogcatEvents,
                     AndroidLogId.LidSystem => Source.LogcatSystem,
@@ -486,31 +862,41 @@ namespace InstantTraceViewer.Perfetto
                     AndroidLogId.LidStats => Source.LogcatStats,
                     AndroidLogId.LidSecurity => Source.LogcatSecurity,
                     AndroidLogId.LidKernel => Source.LogcatKernel,
-                    _ => throw new NotImplementedException($"Unknown AndroidLogId: {evt.LogId}"),
+                    _ => Source.LogcatDefault,
                 };
                 record.Priority = evt.Prio switch
                 {
                     AndroidLogPriority.PrioVerbose => Priority.Verbose,
                     AndroidLogPriority.PrioDebug => Priority.Debug,
-                    AndroidLogPriority.PrioInfo => Priority.Info,
                     AndroidLogPriority.PrioWarn => Priority.Warning,
                     AndroidLogPriority.PrioError => Priority.Error,
                     AndroidLogPriority.PrioFatal => Priority.Fatal,
-                    _ => throw new NotImplementedException($"Unknown AndroidLogPriority: {evt.Prio}"),
+                    AndroidLogPriority.PrioUnused => Priority.Verbose,
+                    _ => Priority.Info, // PRIO_INFO, and like trace_processor a missing priority.
                 };
-                record.Pid = pid;
-                record.Tid = tid;
-                record.NamedValues = [new NamedValue(null, evt.Message ?? string.Empty)];
+                record.Pid = evt.HasPid ? evt.Pid : 0;
+                record.Tid = evt.HasTid ? evt.Tid : 0;
 
-                // evt.Timestamp is more accurate than packet.Timestamp. It's already in the Realtime clock domain.
-                _pendingRecords.Add(new PendingRecord
+                // Binary "events" buffer entries have arguments instead of a message.
+                List<NamedValue> namedValues = new();
+                if (evt.HasMessage || evt.Args.Count == 0)
                 {
-                    Record = record,
-                    TimestampKind = TimestampKind.Clock,
-                    Clock = BuiltinClock.Realtime,
-                    RawTimestamp = evt.Timestamp,
-                    NameResolution = NameResolution.PidTid,
-                });
+                    namedValues.Add(new NamedValue(null, evt.Message ?? string.Empty));
+                }
+                foreach (var arg in evt.Args)
+                {
+                    namedValues.Add(new NamedValue(arg.Name, arg.ValueCase switch
+                    {
+                        AndroidLogPacket.Types.LogEvent.Types.Arg.ValueOneofCase.IntValue => arg.IntValue.ToString(CultureInfo.InvariantCulture),
+                        AndroidLogPacket.Types.LogEvent.Types.Arg.ValueOneofCase.FloatValue => arg.FloatValue.ToString(CultureInfo.InvariantCulture),
+                        AndroidLogPacket.Types.LogEvent.Types.Arg.ValueOneofCase.StringValue => arg.StringValue,
+                        _ => string.Empty,
+                    }));
+                }
+                record.NamedValues = namedValues.ToArray();
+
+                // evt.Timestamp is more accurate than the packet timestamp. It's already in the realtime clock domain.
+                AddPendingRecord(record, NameResolution.PidTid, time: evt.HasTimestamp ? ((uint)BuiltinClock.Realtime, (long)evt.Timestamp) : _currentPacketTime);
             }
         }
     }

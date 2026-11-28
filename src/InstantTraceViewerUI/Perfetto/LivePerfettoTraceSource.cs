@@ -249,7 +249,7 @@ namespace InstantTraceViewerUI.Perfetto
                 }
 
                 // Buffers remain readable after the session ends, until they are freed.
-                foreach (var packet in await client.ReadBuffersAsync(cancellationToken))
+                foreach (var packet in await client.ReadBuffersAsync(cancellationToken, processor.OnMalformedPacket))
                 {
                     processor.ProcessPacket(packet);
                 }
