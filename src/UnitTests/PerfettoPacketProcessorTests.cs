@@ -182,10 +182,16 @@ namespace UnitTests
             processor.ProcessPacket(SliceBeginPacket(100, sequenceId, "A", trackUuid: 1));
             processor.ProcessPacket(SliceBeginPacket(50, sequenceId, "B", trackUuid: 1));
 
+            // After packet loss, deltas can't be trusted, so the timestamp is unresolved (falls back to the earliest timestamp).
+            var afterLoss = SliceBeginPacket(25, sequenceId, "C", trackUuid: 1);
+            afterLoss.PreviousPacketDropped = true;
+            processor.ProcessPacket(afterLoss);
+
             var records = processor.TakeRecords();
 
             Assert.AreEqual(BootToDateTime(5100), records.Single(r => r.Name == "A").Timestamp);
             Assert.AreEqual(BootToDateTime(5150), records.Single(r => r.Name == "B").Timestamp);
+            Assert.AreEqual(BootToDateTime(5100), records.Single(r => r.Name == "C").Timestamp);
         }
 
         [TestMethod]

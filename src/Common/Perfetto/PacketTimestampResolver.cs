@@ -41,9 +41,16 @@ namespace InstantTraceViewer.Perfetto
             _sequenceStates.TryGetValue(packet.TrustedPacketSequenceId, out SequenceState state);
 
             // Packet defaults and sequence-scoped clocks are part of a sequence's incremental state.
-            if (state != null && (packet.IncrementalStateCleared || (packet.SequenceFlags & SeqIncrementalStateCleared) != 0))
+            bool incrementalStateCleared = packet.IncrementalStateCleared || (packet.SequenceFlags & SeqIncrementalStateCleared) != 0;
+            if (state != null && incrementalStateCleared)
             {
                 state.DefaultTimestampClockId = null;
+                state.Clocks.Clear();
+            }
+            else if (state != null && packet.PreviousPacketDropped)
+            {
+                // Lost packets may have carried deltas of incremental clocks, so those clocks can't be trusted until the
+                // producer clears its incremental state and emits a new clock snapshot (like trace_processor's OnPacketLoss).
                 state.Clocks.Clear();
             }
 
