@@ -48,6 +48,40 @@ namespace UnitTests
         private static DateTime BootToDateTime(ulong bootTimestamp, ulong realtimeOffset = RealtimeOffset)
             => DateTime.UnixEpoch + TimeSpan.FromTicks((long)((bootTimestamp + realtimeOffset) / 100));
 
+        internal static TracePacket FlushedPacket() => new TracePacket { ServiceEvent = new TracingServiceEvent { AllDataSourcesFlushed = true } };
+
+        internal static TracePacket ReadCompletedPacket() => new TracePacket { ServiceEvent = new TracingServiceEvent { ReadTracingBuffersCompleted = true } };
+
+        [TestMethod]
+        public void ReadyRecordsFollowFlushAndReadServiceEvents()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(SliceBeginPacket(100, sequenceId: 1, "A", trackUuid: 1));
+            processor.ProcessPacket(FtracePrintPacket((60, 11, "I|10|B")));
+            processor.ProcessPacket(FlushedPacket());
+            processor.ProcessPacket(ReadCompletedPacket());
+            Assert.IsEmpty(processor.TakeReadyRecords(), "Nothing is released until two flushes have completed.");
+
+            processor.ProcessPacket(SliceBeginPacket(50, sequenceId: 2, "C", trackUuid: 2));
+            processor.ProcessPacket(FlushedPacket());
+            processor.ProcessPacket(ReadCompletedPacket());
+            Assert.IsEmpty(processor.TakeReadyRecords(), "The first qualifying read only establishes a release point.");
+
+            processor.ProcessPacket(SliceBeginPacket(10, sequenceId: 3, "D", trackUuid: 3));
+            processor.ProcessPacket(FlushedPacket());
+            processor.ProcessPacket(FlushedPacket());
+            processor.ProcessPacket(ReadCompletedPacket());
+            var ready = processor.TakeReadyRecords();
+            CollectionAssert.AreEqual(new[] { "C", "B", "A" }, ready.Select(r => r.Name).ToArray(), "Records before the previous release point are released sorted.");
+            Assert.IsEmpty(processor.TakeReadyRecords());
+            Assert.AreEqual(0, processor.LateRecordCount);
+
+            var remaining = processor.TakeRecords();
+            Assert.AreEqual("D", remaining.Single().Name);
+            Assert.AreEqual(1, processor.LateRecordCount, "D is older than records already taken.");
+        }
+
         [TestMethod]
         public void TrackEventNamesResolvedFromDescriptorsArrivingLater()
         {

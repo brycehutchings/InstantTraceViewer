@@ -45,11 +45,29 @@ namespace InstantTraceViewer.Perfetto
         private List<PendingRecord> _pendingRecords = new();
         private List<FtraceEvent> _pendingFtracePrints = new();
 
+        // Incremental release state. Positions are counts of the pending lists above (records, ftrace prints).
+        // See TraceSorter in Perfetto's trace_processor: once at least two flushes have completed since the last release,
+        // a "read buffers completed" service event makes everything that arrived before the previous release point final.
+        private (int Records, int FtracePrints) _releaseCandidatePosition;
+        private (int Records, int FtracePrints) _releasedPosition;
+        private int _flushesSinceRelease;
+        private DateTime _latestTakenTimestamp = DateTime.MinValue;
+
         // See ParseSystraceTracePoint in Perfetto's trace_processor for the known structure of the 'Buf' field.
         private readonly Dictionary<(uint pid, int tid), Stack<string>> _ftracePrintStacks = new();
 
         // In rare cases an FTrace end packet won't specify the pid so we have to look it up by last observed tid from a begin packet...
         private readonly Dictionary<int /* tid */, int /* pid */> _ftraceBeginPidTracker = new();
+
+        /// <summary>
+        /// True once a "read buffers completed" service event has been seen, meaning incremental release is possible.
+        /// </summary>
+        public bool HasSeenReadBuffersCompleted { get; private set; }
+
+        /// <summary>
+        /// The number of taken records whose timestamp was older than a record taken in an earlier call.
+        /// </summary>
+        public int LateRecordCount { get; private set; }
 
         public void ProcessPacket(TracePacket packet)
         {
@@ -60,7 +78,11 @@ namespace InstantTraceViewer.Perfetto
             // It must be used as it is consuming packets.
             _internedStringManager.ProcessPacket(packet);
 
-            if (packet.SystemInfo != null)
+            if (packet.ServiceEvent != null)
+            {
+                ProcessServiceEvent(packet.ServiceEvent);
+            }
+            else if (packet.SystemInfo != null)
             {
                 AddMetadataRecord(packet, "SystemInfo", JsonFormatter.Format(packet.SystemInfo));
             }
@@ -102,10 +124,46 @@ namespace InstantTraceViewer.Perfetto
         /// </summary>
         public List<PerfettoRecord> TakeRecords(CancellationToken cancellationToken = default)
         {
-            List<PendingRecord> pendingRecords = _pendingRecords;
-            List<FtraceEvent> pendingFtracePrints = _pendingFtracePrints;
-            _pendingRecords = new();
-            _pendingFtracePrints = new();
+            _flushesSinceRelease = 0;
+            return TakeRecords((_pendingRecords.Count, _pendingFtracePrints.Count), cancellationToken);
+        }
+
+        /// <summary>
+        /// Returns the pending records which Perfetto's service events indicate can no longer be preceded by records
+        /// yet to arrive, sorted by timestamp. Returns an empty list if none are ready.
+        /// </summary>
+        public List<PerfettoRecord> TakeReadyRecords(CancellationToken cancellationToken = default)
+            => TakeRecords(_releasedPosition, cancellationToken);
+
+        private void ProcessServiceEvent(TracingServiceEvent serviceEvent)
+        {
+            if (serviceEvent.AllDataSourcesFlushed)
+            {
+                _flushesSinceRelease++;
+            }
+            else if (serviceEvent.ReadTracingBuffersCompleted)
+            {
+                HasSeenReadBuffersCompleted = true;
+                if (_flushesSinceRelease >= 2)
+                {
+                    _releasedPosition = _releaseCandidatePosition;
+                    _releaseCandidatePosition = (_pendingRecords.Count, _pendingFtracePrints.Count);
+                    _flushesSinceRelease = 0;
+                }
+            }
+        }
+
+        private List<PerfettoRecord> TakeRecords((int Records, int FtracePrints) position, CancellationToken cancellationToken)
+        {
+            List<PendingRecord> pendingRecords = _pendingRecords.GetRange(0, position.Records);
+            List<FtraceEvent> pendingFtracePrints = _pendingFtracePrints.GetRange(0, position.FtracePrints);
+            _pendingRecords.RemoveRange(0, position.Records);
+            _pendingFtracePrints.RemoveRange(0, position.FtracePrints);
+
+            static (int, int) Subtract((int Records, int FtracePrints) a, (int Records, int FtracePrints) b)
+                => (Math.Max(0, a.Records - b.Records), Math.Max(0, a.FtracePrints - b.FtracePrints));
+            _releasedPosition = Subtract(_releasedPosition, position);
+            _releaseCandidatePosition = Subtract(_releaseCandidatePosition, position);
 
             ProcessFtracePrints(pendingRecords, pendingFtracePrints, cancellationToken);
 
@@ -113,10 +171,20 @@ namespace InstantTraceViewer.Perfetto
             for (int i = 0; i < pendingRecords.Count; i++)
             {
                 records[i] = ResolvePendingRecord(pendingRecords[i]);
+                if (records[i].Timestamp < _latestTakenTimestamp)
+                {
+                    LateRecordCount++;
+                }
             }
 
             // Stable sort so that records with equal timestamps stay in arrival order.
-            return records.OrderBy(r => r.Timestamp).ToList();
+            List<PerfettoRecord> sortedRecords = records.OrderBy(r => r.Timestamp).ToList();
+            if (sortedRecords.Count > 0 && sortedRecords[^1].Timestamp > _latestTakenTimestamp)
+            {
+                _latestTakenTimestamp = sortedRecords[^1].Timestamp;
+            }
+
+            return sortedRecords;
         }
 
         private PerfettoRecord ResolvePendingRecord(in PendingRecord pendingRecord)
