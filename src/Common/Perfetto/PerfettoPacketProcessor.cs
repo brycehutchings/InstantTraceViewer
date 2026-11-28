@@ -143,7 +143,7 @@ namespace InstantTraceViewer.Perfetto
         /// yet to arrive, sorted by timestamp. Returns an empty list if none are ready.
         /// </summary>
         public List<PerfettoRecord> TakeReadyRecords(CancellationToken cancellationToken = default)
-            => TakeRecords(_releasedPosition, cancellationToken);
+            => _releasedPosition == (0, 0) ? new List<PerfettoRecord>() : TakeRecords(_releasedPosition, cancellationToken);
 
         private void ProcessServiceEvent(TracingServiceEvent serviceEvent)
         {

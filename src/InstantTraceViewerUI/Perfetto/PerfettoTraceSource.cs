@@ -4,6 +4,7 @@ using System.Threading;
 using System.Collections.Generic;
 using InstantTraceViewer;
 using InstantTraceViewer.Perfetto;
+using Google.Protobuf;
 using Perfetto.Protos;
 
 namespace InstantTraceViewerUI.Perfetto
@@ -65,7 +66,8 @@ namespace InstantTraceViewerUI.Perfetto
 
         public int LostEvents => 0;
 
-        // Perfetto parsing is quite slow and must be sorted at the end, so events can't stream out as they are parsed. So we indicate preprocessing is happening until all of the data is ready.
+        // Perfetto records must be sorted before they are shown. Unless the trace has service events that allow records to be released
+        // incrementally (write_into_file traces), nothing can be shown until the whole trace has been parsed.
         public bool IsPreprocessingData { get; private set; } = true;
 
         public ITraceTableSnapshot CreateSnapshot()
@@ -95,33 +97,33 @@ namespace InstantTraceViewerUI.Perfetto
         {
             try
             {
-                Trace trace;
-                using (_fileStream)
-                {
-                    trace = Trace.Parser.ParseFrom(_fileStream);
-                }
-
                 var processor = new PerfettoPacketProcessor();
-                foreach (var packet in trace.Packet)
+                using (_fileStream)
+                using (var input = new CodedInputStream(_fileStream, leaveOpen: true))
                 {
-                    _tokenSource.Token.ThrowIfCancellationRequested();
-                    processor.ProcessPacket(packet);
-                }
-
-                List<PerfettoRecord> records = processor.TakeRecords(_tokenSource.Token);
-
-                _traceRecordsLock.EnterWriteLock();
-                try
-                {
-                    foreach (var record in records)
+                    // A trace file is a serialized Trace message, which is a sequence of length-prefixed TracePacket fields.
+                    // Read one packet at a time so that records can be shown before the whole file is parsed.
+                    uint packetTag = WireFormat.MakeTag(Trace.PacketFieldNumber, WireFormat.WireType.LengthDelimited);
+                    uint tag;
+                    while ((tag = input.ReadTag()) != 0)
                     {
-                        _traceRecords.Add(record);
+                        _tokenSource.Token.ThrowIfCancellationRequested();
+                        if (tag != packetTag)
+                        {
+                            input.SkipLastField();
+                            continue;
+                        }
+
+                        var packet = new TracePacket();
+                        input.ReadMessage(packet);
+                        processor.ProcessPacket(packet);
+
+                        // Traces recorded with write_into_file contain service events that allow records to be released early.
+                        AddRecords(processor.TakeReadyRecords(_tokenSource.Token));
                     }
                 }
-                finally
-                {
-                    _traceRecordsLock.ExitWriteLock();
-                }
+
+                AddRecords(processor.TakeRecords(_tokenSource.Token));
             }
             catch (OperationCanceledException)
             {
@@ -131,6 +133,29 @@ namespace InstantTraceViewerUI.Perfetto
             {
                 IsPreprocessingData = false;
             }
+        }
+
+        private void AddRecords(List<PerfettoRecord> records)
+        {
+            if (records.Count == 0)
+            {
+                return;
+            }
+
+            _traceRecordsLock.EnterWriteLock();
+            try
+            {
+                foreach (var record in records)
+                {
+                    _traceRecords.Add(record);
+                }
+            }
+            finally
+            {
+                _traceRecordsLock.ExitWriteLock();
+            }
+
+            IsPreprocessingData = false;
         }
     }
 }
