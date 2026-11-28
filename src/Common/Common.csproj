@@ -26,4 +26,10 @@
     <Exec Command="&quot;$(ProtocPath)&quot; --csharp_out=&quot;Perfetto\Protobuf&quot; &quot;Perfetto\Protobuf\perfetto_trace.proto&quot;" />
   </Target>
 
+  <Target Name="GenerateIpcProto" BeforeTargets="PrepareForBuild" Inputs="Perfetto\Protobuf\perfetto_ipc.proto" Outputs="Perfetto\Protobuf\PerfettoIpc.cs">
+    <Message Importance="High" Text="Updating C# from Perfetto IPC protobuf file..." />
+    <Error Condition="!Exists('$(ProtocPath)')" Text="The restored protoc executable was not found at '$(ProtocPath)'. Run 'dotnet restore --force --no-cache'." />
+    <Exec Command="&quot;$(ProtocPath)&quot; --csharp_out=&quot;Perfetto\Protobuf&quot; &quot;Perfetto\Protobuf\perfetto_ipc.proto&quot;" />
+  </Target>
+
 </Project>

@@ -1,0 +1,90 @@
+// Minimal subset of Perfetto's IPC protocol needed to act as a tracing consumer.
+// Field numbers must match these upstream files:
+//   https://github.com/google/perfetto/blob/main/protos/perfetto/ipc/wire_protocol.proto
+//   https://github.com/google/perfetto/blob/main/protos/perfetto/ipc/consumer_port.proto
+// TraceConfig and TraceStats are carried as raw bytes (wire-compatible with the embedded messages) so this file
+// doesn't depend on perfetto_trace.proto.
+
+syntax = "proto2";
+
+// The package name is not part of the wire protocol, so a distinct one is used to avoid clashing with perfetto_trace.proto.
+package perfetto.ipc;
+
+option csharp_namespace = "Perfetto.Protos.Ipc";
+
+message IPCFrame {
+  message BindService {
+    optional string service_name = 1;
+  }
+  message BindServiceReply {
+    message MethodInfo {
+      optional uint32 id = 1;
+      optional string name = 2;
+    }
+    optional bool success = 1;
+    optional uint32 service_id = 2;
+    repeated MethodInfo methods = 3;
+  }
+  message InvokeMethod {
+    optional uint32 service_id = 1;
+    optional uint32 method_id = 2;
+    optional bytes args_proto = 3;
+    optional bool drop_reply = 4;
+  }
+  message InvokeMethodReply {
+    optional bool success = 1;
+    optional bool has_more = 2;
+    optional bytes reply_proto = 3;
+  }
+  message RequestError {
+    optional string error = 1;
+  }
+
+  optional uint64 request_id = 2;
+  oneof msg {
+    BindService msg_bind_service = 3;
+    BindServiceReply msg_bind_service_reply = 4;
+    InvokeMethod msg_invoke_method = 5;
+    InvokeMethodReply msg_invoke_method_reply = 6;
+    RequestError msg_request_error = 7;
+  }
+}
+
+message EnableTracingRequest {
+  optional bytes trace_config = 1; // perfetto.protos.TraceConfig
+}
+
+message EnableTracingResponse {
+  oneof state {
+    bool disabled = 1;
+  }
+  optional string error = 3;
+}
+
+message DisableTracingRequest {}
+message DisableTracingResponse {}
+
+message ReadBuffersRequest {}
+message ReadBuffersResponse {
+  message Slice {
+    optional bytes data = 1;
+    optional bool last_slice_for_packet = 2;
+  }
+  repeated Slice slices = 2;
+}
+
+message FreeBuffersRequest {
+  repeated uint32 buffer_ids = 1;
+}
+message FreeBuffersResponse {}
+
+message FlushRequest {
+  optional uint32 timeout_ms = 1;
+  optional uint64 flags = 2;
+}
+message FlushResponse {}
+
+message GetTraceStatsRequest {}
+message GetTraceStatsResponse {
+  optional bytes trace_stats = 1; // perfetto.protos.TraceStats
+}
