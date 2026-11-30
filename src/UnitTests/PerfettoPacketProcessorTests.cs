@@ -54,6 +54,60 @@ namespace UnitTests
 
         internal static TracePacket ReadCompletedPacket() => new TracePacket { ServiceEvent = new TracingServiceEvent { ReadTracingBuffersCompleted = true } };
 
+        private static TracePacket ServiceEventPacket(ulong bootTimestamp, TracingServiceEvent serviceEvent)
+            => new TracePacket { Timestamp = bootTimestamp, TrustedPacketSequenceId = 1, ServiceEvent = serviceEvent };
+
+        // Like the tracing service does for each flush and read requested by a consumer.
+        private static void FlushAndRead(PerfettoPacketProcessor processor, ulong flushStarted, ulong flushCompleted)
+        {
+            processor.ProcessPacket(ServiceEventPacket(flushStarted, new TracingServiceEvent { FlushStarted = true }));
+            processor.ProcessPacket(ServiceEventPacket(flushCompleted, new TracingServiceEvent { AllDataSourcesFlushed = true }));
+            processor.ProcessPacket(ServiceEventPacket(flushCompleted, new TracingServiceEvent { ReadTracingBuffersCompleted = true }));
+        }
+
+        private const ulong Second = 1_000_000_000;
+
+        [TestMethod]
+        public void ReadyRecordsAreOlderThanFlushStartMinusSlack()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(SliceBeginPacket(10 * Second, sequenceId: 2, "A", trackUuid: 1));
+            processor.ProcessPacket(FtracePrintPacket((9 * Second, 11, "I|10|B")));
+            processor.ProcessPacket(SliceBeginPacket(10_600_000_000, sequenceId: 2, "C", trackUuid: 1));
+            FlushAndRead(processor, flushStarted: 11 * Second, flushCompleted: 11 * Second + 3_000_000);
+            CollectionAssert.AreEqual(new[] { "B", "A" }, processor.TakeReadyRecords().Select(r => r.Name).ToArray(), "C is within the slack of the flush start.");
+            Assert.IsEmpty(processor.TakeReadyRecords(), "Nothing more is ready until the next read.");
+
+            // D was committed late, but is still released in order with C. A record stamped near boot can't stall release.
+            processor.ProcessPacket(SliceBeginPacket(10_550_000_000, sequenceId: 3, "D", trackUuid: 2));
+            processor.ProcessPacket(SliceBeginPacket(12 * Second, sequenceId: 2, "E", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(1, sequenceId: 4, "Zero", trackUuid: 3));
+            FlushAndRead(processor, flushStarted: 12_500_000_000, flushCompleted: 12_500_000_000 + 3_000_000);
+            CollectionAssert.AreEqual(new[] { "Zero", "D", "C" }, processor.TakeReadyRecords().Select(r => r.Name).ToArray());
+            Assert.AreEqual(1, processor.LateRecordCount, "Only the record stamped near boot is older than records already taken.");
+
+            Assert.AreEqual("E", processor.TakeRecords().Single().Name);
+        }
+
+        [TestMethod]
+        public void ReleaseCutoffUsesFlushStartEvenIfFlushTimedOut()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(SliceBeginPacket(9_400_000_000, sequenceId: 2, "A", trackUuid: 1));
+            processor.ProcessPacket(SliceBeginPacket(9_600_000_000, sequenceId: 2, "B", trackUuid: 1));
+
+            // A timed out flush is still reported as completed, but a producer may not have committed its data.
+            FlushAndRead(processor, flushStarted: 10 * Second, flushCompleted: 15 * Second);
+            CollectionAssert.AreEqual(new[] { "A" }, processor.TakeReadyRecords().Select(r => r.Name).ToArray());
+
+            // Older tracing services don't emit FlushStarted, so the flush's completion time is used instead.
+            processor.ProcessPacket(ServiceEventPacket(20 * Second, new TracingServiceEvent { AllDataSourcesFlushed = true }));
+            processor.ProcessPacket(ServiceEventPacket(20 * Second, new TracingServiceEvent { ReadTracingBuffersCompleted = true }));
+            CollectionAssert.AreEqual(new[] { "B" }, processor.TakeReadyRecords().Select(r => r.Name).ToArray());
+        }
+
         [TestMethod]
         public void ReadyRecordsFollowFlushAndReadServiceEvents()
         {

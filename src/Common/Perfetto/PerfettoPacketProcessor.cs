@@ -70,9 +70,22 @@ namespace InstantTraceViewer.Perfetto
         private bool _preserveFtraceBuffer;
         private readonly Dictionary<uint, (uint ClockId, long TimestampNs)> _ftraceCpuDataStart = new();
 
-        // Incremental release state. Positions are counts of the pending lists above (records, ftrace prints).
-        // See TraceSorter in Perfetto's trace_processor: once at least two flushes have completed since the last release,
-        // a "read buffers completed" service event makes everything that arrived before the previous release point final.
+        // Incremental release state. Records already shown can't be reordered, so records are held until no older record
+        // can still arrive. When a flush completes, every producer has committed the data it wrote before the flush
+        // started, so once that data has been read (a "read buffers completed" service event), records older than the
+        // flush's start can be released. Some producers stamp events slightly in the past (hundreds of milliseconds on a
+        // Quest 3), so a slack is subtracted. All of this is in BOOTTIME, the clock service events are stamped with.
+        // Unlike trace_processor's TraceSorter, which releases by arrival order, this cuts by timestamp, so records
+        // committed just after a read don't end up behind newer records that were already released.
+        private const long ReleaseSlackNs = 500_000_000;
+        private readonly Queue<long> _flushStartedBootNs = new(); // Start times of flushes that haven't completed yet.
+        private long? _completedFlushStartedBootNs;
+        private long? _releaseCutoffBootNs;
+        private bool _releaseCutoffAdvanced;
+
+        // Fallback for traces whose service events have no timestamps, like trace_processor's TraceSorter: once at least
+        // two flushes have completed since the last release, a "read buffers completed" service event makes everything
+        // that arrived before the previous release point final. Positions are counts of the pending lists above.
         private (int Records, int FtracePrints) _releaseCandidatePosition;
         private (int Records, int FtracePrints) _releasedPosition;
         private int _flushesSinceRelease;
@@ -237,6 +250,7 @@ namespace InstantTraceViewer.Perfetto
         public List<PerfettoRecord> TakeRecords(CancellationToken cancellationToken = default)
         {
             _flushesSinceRelease = 0;
+            _releaseCutoffAdvanced = false;
             return TakeRecords((_pendingRecords.Count, _pendingFtracePrints.Count), cancellationToken);
         }
 
@@ -245,18 +259,88 @@ namespace InstantTraceViewer.Perfetto
         /// yet to arrive, sorted by timestamp. Returns an empty list if none are ready.
         /// </summary>
         public List<PerfettoRecord> TakeReadyRecords(CancellationToken cancellationToken = default)
-            => _releasedPosition == (0, 0) ? new List<PerfettoRecord>() : TakeRecords(_releasedPosition, cancellationToken);
+        {
+            if (!_releaseCutoffBootNs.HasValue)
+            {
+                return _releasedPosition == (0, 0) ? new List<PerfettoRecord>() : TakeRecords(_releasedPosition, cancellationToken);
+            }
+
+            if (!_releaseCutoffAdvanced)
+            {
+                return new List<PerfettoRecord>();
+            }
+
+            _releaseCutoffAdvanced = false;
+            long cutoff = _releaseCutoffBootNs.Value;
+
+            // Records without a timestamp, or whose clock can't be converted, are released rather than held forever.
+            bool IsReady((uint ClockId, long TimestampNs)? time) => ToBootTimeNs(time) is not long bootNs || bootNs < cutoff;
+            List<PendingRecord> readyRecords = TakeWhere(_pendingRecords, r => IsReady(r.Time));
+            List<PendingSystracePoint> readyFtracePrints = TakeWhere(_pendingFtracePrints, p => IsReady(p.Time));
+            return TakeRecords(readyRecords, readyFtracePrints, cancellationToken);
+        }
+
+        // Removes the items matching the predicate from the list, preserving the order of both.
+        private static List<T> TakeWhere<T>(List<T> pending, Func<T, bool> predicate)
+        {
+            var taken = new List<T>();
+            int kept = 0;
+            for (int i = 0; i < pending.Count; i++)
+            {
+                if (predicate(pending[i]))
+                {
+                    taken.Add(pending[i]);
+                }
+                else
+                {
+                    pending[kept++] = pending[i];
+                }
+            }
+            pending.RemoveRange(kept, pending.Count - kept);
+            return taken;
+        }
+
+        private long? ToBootTimeNs((uint ClockId, long TimestampNs)? time)
+            => time.HasValue && _clockTracker.TryConvert(time.Value.ClockId, time.Value.TimestampNs, (uint)BuiltinClock.Boottime, out long bootNs)
+                ? bootNs : null;
 
         private void ProcessServiceEvent(TracingServiceEvent serviceEvent)
         {
-            if (serviceEvent.AllDataSourcesFlushed)
+            long? eventBootNs = ToBootTimeNs(_currentPacketTime);
+            if (serviceEvent.FlushStarted)
+            {
+                if (eventBootNs.HasValue)
+                {
+                    _flushStartedBootNs.Enqueue(eventBootNs.Value);
+                }
+            }
+            else if (serviceEvent.AllDataSourcesFlushed)
             {
                 _flushesSinceRelease++;
+
+                // The service also reports a flush as completed when it times out (5 seconds later, while some producer
+                // may still hold uncommitted data), so the flush's start is the safe bound. Pairing with the oldest
+                // outstanding start is conservative even if flushes complete out of order. Older services don't emit
+                // FlushStarted, so fall back to when the flush completed.
+                long? flushBootNs = _flushStartedBootNs.TryDequeue(out long startedBootNs) ? startedBootNs : eventBootNs;
+                if (flushBootNs.HasValue)
+                {
+                    _completedFlushStartedBootNs = flushBootNs;
+                }
             }
             else if (serviceEvent.ReadTracingBuffersCompleted)
             {
                 HasSeenReadBuffersCompleted = true;
-                if (_flushesSinceRelease >= 2)
+                if (_completedFlushStartedBootNs.HasValue)
+                {
+                    long cutoff = _completedFlushStartedBootNs.Value - ReleaseSlackNs;
+                    if (cutoff > (_releaseCutoffBootNs ?? long.MinValue))
+                    {
+                        _releaseCutoffBootNs = cutoff;
+                        _releaseCutoffAdvanced = true;
+                    }
+                }
+                else if (_flushesSinceRelease >= 2)
                 {
                     _releasedPosition = _releaseCandidatePosition;
                     _releaseCandidatePosition = (_pendingRecords.Count, _pendingFtracePrints.Count);
@@ -277,6 +361,11 @@ namespace InstantTraceViewer.Perfetto
             _releasedPosition = Subtract(_releasedPosition, position);
             _releaseCandidatePosition = Subtract(_releaseCandidatePosition, position);
 
+            return TakeRecords(pendingRecords, pendingFtracePrints, cancellationToken);
+        }
+
+        private List<PerfettoRecord> TakeRecords(List<PendingRecord> pendingRecords, List<PendingSystracePoint> pendingFtracePrints, CancellationToken cancellationToken)
+        {
             ParseSystracePoints(pendingRecords, pendingFtracePrints, cancellationToken);
 
             var records = new List<PerfettoRecord>(pendingRecords.Count);
