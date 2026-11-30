@@ -104,9 +104,10 @@ namespace InstantTraceViewerUI
             // Snapshot of the trace table used to compute the Tracks.
             public ITraceTableSnapshot TraceTableSnapshot;
 
-            public DateTime StartTraceTable => TraceTableSnapshot.GetTimestamp(0);
+            // Rows are usually in timestamp order, but not always (e.g. events that arrived late during a live session).
+            public DateTime StartTraceTable;
 
-            public DateTime EndTraceTable => TraceTableSnapshot.GetTimestamp(TraceTableSnapshot.RowCount - 1);
+            public DateTime EndTraceTable;
         }
 
         private Task<ComputedTracks> _computedTracksTask = null;
@@ -785,9 +786,20 @@ namespace InstantTraceViewerUI
             var stopwatch = Stopwatch.StartNew();
 
             Dictionary<PidTidKey, Track> tracks = new();
+            DateTime startTraceTable = DateTime.MaxValue, endTraceTable = DateTime.MinValue;
 
             for (int i = 0; i < traceTable.RowCount; i++)
             {
+                DateTime traceEventTime = traceTable.GetTimestamp(i);
+                if (traceEventTime < startTraceTable)
+                {
+                    startTraceTable = traceEventTime;
+                }
+                if (traceEventTime > endTraceTable)
+                {
+                    endTraceTable = traceEventTime;
+                }
+
                 PidTidKey trackKey = new PidTidKey(traceTable.GetProcessId(i), traceTable.GetThreadId(i));
 
                 // If PID or TID is 0 or -1 (these are values from ETW parsing sometimes) then there is no process/thread attributed to the event.
@@ -812,7 +824,6 @@ namespace InstantTraceViewerUI
                     track.ThreadName = traceTable.GetColumnValueNameForId(i, traceTable.Schema.ThreadIdColumn);
                 }
 
-                DateTime traceEventTime = traceTable.GetTimestamp(i);
                 string name = traceTable.GetName(i);
 
                 UnifiedOpcode opcode = traceTable.Schema.UnifiedOpcodeColumn != null ? traceTable.GetUnifiedOpcode(i) : UnifiedOpcode.None;
@@ -845,7 +856,6 @@ namespace InstantTraceViewerUI
             // Add implicit stops for any starts that are still open
             foreach (var trackKeyValue in tracks)
             {
-                DateTime endTraceTable = traceTable.GetTimestamp(traceTable.RowCount - 1);
                 while (trackKeyValue.Value.StartEvents.TryPop(out Track.StartEvent startEvent))
                 {
                     trackKeyValue.Value.Bars.Add(new Bar { Start = startEvent.Timestamp, Stop = endTraceTable, Depth = trackKeyValue.Value.StartEvents.Count, Name = startEvent.Name, Color = GenerateColorFromName(startEvent.Name), VisibleRowIndex = startEvent.VisibleRowIndex });
@@ -887,7 +897,7 @@ namespace InstantTraceViewerUI
 
             Trace.WriteLine($"Grouped and sorted events in {stopwatch.ElapsedMilliseconds}ms");
 
-            return new ComputedTracks { Tracks = computedTracks, TraceTableSnapshot = traceTable };
+            return new ComputedTracks { Tracks = computedTracks, TraceTableSnapshot = traceTable, StartTraceTable = startTraceTable, EndTraceTable = endTraceTable };
         }
 
         private static uint DarkenColor(uint originalColor)

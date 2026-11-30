@@ -110,6 +110,18 @@ namespace InstantTraceViewer.Adb
             }
         }
 
+        /// <summary>
+        /// Opens a bidirectional stream to a Unix domain socket on the device (e.g. /dev/socket/traced_consumer).
+        /// Disposing the stream closes the connection.
+        /// </summary>
+        public async Task<Stream> OpenLocalSocketAsync(AdbDevice device, string socketPath, CancellationToken cancellationToken)
+        {
+            var connection = await OpenDeviceServiceAsync(device, $"localfilesystem:{socketPath}", cancellationToken);
+
+            // The stream owns the underlying socket.
+            return connection.Stream;
+        }
+
         private async Task<AdbProtocolConnection> OpenDeviceServiceAsync(AdbDevice device, string service, CancellationToken cancellationToken)
         {
             var connection = await AdbProtocolConnection.ConnectAsync(_host, _port, cancellationToken);

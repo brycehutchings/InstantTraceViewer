@@ -159,6 +159,18 @@ namespace InstantTraceViewerUI
             }
         }
 
+        public static string? PerfettoConfigOpenLocation
+        {
+            get
+            {
+                return Key.GetValue("PerfettoConfigOpenLocation", null) as string;
+            }
+            set
+            {
+                Key.SetValue("PerfettoConfigOpenLocation", value!);
+            }
+        }
+
         public static string? EtlOpenLocation
         {
             get
@@ -207,6 +219,16 @@ namespace InstantTraceViewerUI
         public static IReadOnlyList<string> GetRecentlyOpenedWprp()
         {
             return GetMru("RecentlyOpenedWprp");
+        }
+
+        public static void AddRecentlyOpenedPerfettoConfig(string file)
+        {
+            AddMru("RecentlyOpenedPerfettoConfig", file);
+        }
+
+        public static IReadOnlyList<string> GetRecentlyOpenedPerfettoConfig()
+        {
+            return GetMru("RecentlyOpenedPerfettoConfig");
         }
 
         public static void AddRecentlyUsedItvf(string file)

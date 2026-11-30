@@ -1,5 +1,6 @@
 ﻿using System;
 using InstantTraceViewer;
+using InstantTraceViewer.Perfetto;
 
 namespace InstantTraceViewerUI.Perfetto
 {
@@ -30,10 +31,20 @@ namespace InstantTraceViewerUI.Perfetto
                     traceRecord.Tid <= 0 ? string.Empty :
                     !string.IsNullOrEmpty(traceRecord.ThreadName) ? $"{traceRecord.Tid} ({traceRecord.ThreadName})" : traceRecord.Tid.ToString();
             }
+            else if (column == PerfettoTraceSource.ColumnUid)
+            {
+                return
+                    !traceRecord.Uid.HasValue ? string.Empty :
+                    !string.IsNullOrEmpty(traceRecord.UidName) ? $"{traceRecord.Uid} ({traceRecord.UidName})" : traceRecord.Uid.ToString();
+            }
+            else if (column == PerfettoTraceSource.ColumnType)
+            {
+                return traceRecord.Type == EventType.None ? "" :
+                    traceRecord.Type.ToString();
+            }
             else if (column == PerfettoTraceSource.ColumnCategory)
             {
-                return traceRecord.Category == Category.None ? "" :
-                    traceRecord.Category.ToString();
+                return traceRecord.Category ?? string.Empty;
             }
             else if (column == PerfettoTraceSource.ColumnPriority)
             {
@@ -61,6 +72,7 @@ namespace InstantTraceViewerUI.Perfetto
         public string GetColumnValueNameForId(int rowIndex, TraceSourceSchemaColumn column)
             => column == PerfettoTraceSource.ColumnProcess ? RecordSnapshot[rowIndex].ProcessName :
                column == PerfettoTraceSource.ColumnThread ? RecordSnapshot[rowIndex].ThreadName :
+               column == PerfettoTraceSource.ColumnUid ? RecordSnapshot[rowIndex].UidName :
                throw new NotSupportedException();
 
 
@@ -71,21 +83,22 @@ namespace InstantTraceViewerUI.Perfetto
         public int GetColumnValueInt(int rowIndex, TraceSourceSchemaColumn column)
             => column == PerfettoTraceSource.ColumnProcess ? RecordSnapshot[rowIndex].Pid :
                column == PerfettoTraceSource.ColumnThread ? RecordSnapshot[rowIndex].Tid :
+               column == PerfettoTraceSource.ColumnUid ? RecordSnapshot[rowIndex].Uid ?? -1 :
                throw new NotSupportedException();
 
         public UnifiedLevel GetColumnValueUnifiedLevel(int rowIndex, TraceSourceSchemaColumn column)
-            => column == PerfettoTraceSource.ColumnPriority ? ConvertCategoryToLevel(RecordSnapshot[rowIndex].Priority) :
+            => column == PerfettoTraceSource.ColumnPriority ? ConvertPriorityToLevel(RecordSnapshot[rowIndex].Priority) :
                throw new NotSupportedException();
 
         public UnifiedOpcode GetColumnValueUnifiedOpcode(int rowIndex, TraceSourceSchemaColumn column)
-            => RecordSnapshot[rowIndex].Category switch
+            => RecordSnapshot[rowIndex].Type switch
             {
-                Category.Begin => UnifiedOpcode.Start,
-                Category.End => UnifiedOpcode.Stop,
+                EventType.Begin => UnifiedOpcode.Start,
+                EventType.End => UnifiedOpcode.Stop,
                 _ => UnifiedOpcode.None
             };
 
-        private UnifiedLevel ConvertCategoryToLevel(Priority priority)
+        private UnifiedLevel ConvertPriorityToLevel(Priority priority)
             => priority == Priority.Verbose ? UnifiedLevel.Verbose :
                priority == Priority.Debug ? UnifiedLevel.Verbose :
                priority == Priority.Info ? UnifiedLevel.Info :

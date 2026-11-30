@@ -1,13 +1,14 @@
-﻿using InstantTraceViewer;
-using System;
-
-namespace InstantTraceViewerUI.Perfetto
+namespace InstantTraceViewer.Perfetto
 {
-    internal enum Source {
+    public enum Source
+    {
         Metadata,
 
         TrackEvent,
         FTrace,
+
+        // Process lifetime, signals, memory kills and suspend/resume, mostly from kernel (ftrace) events.
+        System,
         LogcatDefault,
         LogcatRadio,
         LogcatEvents,
@@ -18,12 +19,15 @@ namespace InstantTraceViewerUI.Perfetto
         LogcatKernel,
     };
 
-    internal enum Category { 
-        None,Begin,
+    public enum EventType
+    {
+        None,
+        Begin,
         End,
+        Counter,
     }
 
-    internal enum Priority
+    public enum Priority
     {
         Verbose,
         Debug,
@@ -33,15 +37,22 @@ namespace InstantTraceViewerUI.Perfetto
         Fatal,
     }
 
-    internal struct PerfettoRecord
+    public struct PerfettoRecord
     {
         public int Pid;
         public string ProcessName;
         public int Tid;
         public string ThreadName;
+
+        // The Android (Linux) user ID of the process, and its display name (system UID name, package names or user name).
+        public int? Uid;
+        public string UidName;
         public string Name;
         public Source Source;
-        public Category Category;
+        public EventType Type;
+
+        // Comma-separated TrackEvent (or counter track) categories.
+        public string Category;
         public Priority Priority;
         public DateTime Timestamp;
         public NamedValue[] NamedValues;

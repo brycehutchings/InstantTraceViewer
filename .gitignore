@@ -1,4 +1,5 @@
 /.vs/
+/.perfetto-corpus/
 bin/
 obj/
 x64/

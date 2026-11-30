@@ -1,0 +1,197 @@
+{
+  "perfettoRevision": "f98fd37411f2096b4eb382922511c485926db6e4",
+  "traces": [
+    {
+      "name": "android_log.pb",
+      "sha256": "841512535c2a95f024443455719adefdbed96073eb48a1ba950ed117d615e4d9"
+    },
+    {
+      "name": "android_log_ring_buffer_mode.pb",
+      "sha256": "130113fd0efb6ca6a7de1c36cb7c27a5e06f2dea5cf1183f39594b6882d0a6f9"
+    },
+    {
+      "name": "compressed.pb",
+      "sha256": "33d25b9d884f18f04b1f9ded6aadd75e630d5605e5b157e9d1da8f15bea52d96"
+    },
+    {
+      "name": "compressed.pb.gz",
+      "sha256": "20a762af59c421dea4211e371299016b47ce7e520f69fc981bd7d43dd9b23be1"
+    },
+    {
+      "name": "example_android_trace_30s.pb.gz",
+      "sha256": "6716542d89bb2d1d9bd7c43d696111184a274bcecf0b3a468388b0d95b3c5336"
+    },
+    {
+      "name": "track_event_typed_args.pb",
+      "sha256": "cd5c861185ff6cb14d080f07c2d92b137c985df6aa515850e8acf761b044a84f"
+    },
+    {
+      "name": "track_event_ordered.pb",
+      "sha256": "1bab9bdb32c88b22a0e8f09ddad84338c5c320e416429f92e6d7ff5a671eb06e"
+    },
+    {
+      "name": "track_event_process_rename.pftrace",
+      "sha256": "c683d90e8cc43b0400d50fcfb50af8afea5b2b819cc507fc7d6451b6478beba1"
+    },
+    {
+      "name": "track_event_with_description.perfetto-trace",
+      "sha256": "60ed4ad8fb3fd79fdcbde6ac0c331c05751c0df6fe1a923c6aa23f09b0dbf275"
+    },
+    {
+      "name": "trace_with_uuid.pftrace",
+      "sha256": "825f5e43c09e067e68b940094044087cd25c32db1a69d30f781f912a0bf115d2"
+    },
+    {
+      "name": "trace_with_descriptor.pftrace",
+      "sha256": "ce3e83427ce4c55dc348daaf6553b1750bd8f874da54337458ed4bffb6a78b46"
+    },
+    {
+      "name": "missing_track_names.pb",
+      "sha256": "40d27f4b6ec2f865f38e25abdd64293f6e5e7cb9dcf0bd3cd2c1964ab9970a70"
+    },
+    {
+      "name": "chrome_missing_track_names.pb.gz",
+      "sha256": "9e4bfdf42a7e180599ab9fe7872333e4ae37f5a58bd228896724fdf3c7df7d67"
+    },
+    {
+      "name": "counter_precision.pftrace",
+      "sha256": "aefa7d23f0b4f893b01b80e4d19b2f5dd1dc45aa1551cb06a023a660d7c491e3"
+    },
+    {
+      "name": "chrome_android_systrace.pftrace",
+      "sha256": "a96005e5ee9059b89347573f7a7ca53097244fb3532956e0a62897ad77be2ddf"
+    },
+    {
+      "name": "chrome_example_wikipedia.perfetto_trace.gz",
+      "sha256": "7401f67e30cb025b113cef1db53d7e154705e688e33142f65fd7875df26f2cf0"
+    },
+    {
+      "name": "chrome_rendering_desktop.pftrace",
+      "sha256": "f61971e42ea0ce0f6da71c87a0ab19da0e13deca0fa90c6bdc98782af01ae702"
+    },
+    {
+      "name": "chrome_input_with_frame_view.pftrace",
+      "sha256": "a93548822e481508c728ccc5da3ad34afcd0aec02ca7a7a4dad84ff340ee5975"
+    },
+    {
+      "name": "chrome_5672_histograms.pftrace.gz",
+      "sha256": "a09bd44078ac71bcfbc901b0544750e8344d0d0f6f96e220f700a5a53fa932ee"
+    },
+    {
+      "name": "api24_startup_cold.perfetto-trace",
+      "sha256": "ac006a3ec74fac70feb58c2cfad840c552af0ebd25f03bdfbf14d5f77148764b"
+    },
+    {
+      "name": "api31_startup_cold.perfetto-trace",
+      "sha256": "aadf4a141dc0249abd4d7080a7d94bd614949eb0e7398fa6f3c75b503c70dade"
+    },
+    {
+      "name": "android_startup_real.perfetto_trace",
+      "sha256": "e5dcbdf8b87cea287268648d89262e8eeafd975e195d9ef9b14e574ce176ede3"
+    },
+    {
+      "name": "android_boot.pftrace",
+      "sha256": "660231895e7c1816bcbd02771fdf825917ba0540124c3fdd174c1a91470b9448"
+    },
+    {
+      "name": "android_anr.pftrace.gz",
+      "sha256": "e97f030d330179bb48b6756437c96e6575145b1e9dcc6b2fcfba4ec7710c7a1d"
+    },
+    {
+      "name": "android_job_scheduler.perfetto-trace",
+      "sha256": "9941708f26c9dddfb250f8fdbef94a160302e3020c677f86287a3c061a430738"
+    },
+    {
+      "name": "android_calculator_startup.pb",
+      "sha256": "c71765f5ea1588fa2ba63db86d04652b5feb3647923f85bad951163157c95718"
+    },
+    {
+      "name": "webview_jank.pb",
+      "sha256": "c9c268e09755625d8b5fad404ccca2e657a8b061417d7e10f03984887e942548"
+    },
+    {
+      "name": "event_latency_with_args.perfetto-trace",
+      "sha256": "c3d28fa97b1fcb515cacccdcddcda8981f5f2c6d20df682c59bcfdd8762954c2"
+    },
+    {
+      "name": "compact_sched.pb",
+      "sha256": "1fd2a81ae4354a38f3b433b516f083c9a8c378fe7043450ba7fee84d7fb2f5d8"
+    },
+    {
+      "name": "ftrace_kernel_trackevent.pftrace",
+      "sha256": "9f28782f2f52b3bacef7ae4edf790393fb406cc1468417c7111c5abb307f5936"
+    },
+    {
+      "name": "multi_machine_trace.pb",
+      "sha256": "366c817527d84de98bac52943381965425fd959fa1c824dd856237a4cb3c9722"
+    },
+    {
+      "name": "synth_1.pb",
+      "sha256": "60f6625513a9d37260b08dc655e76b88333ff36012271b2565ddc0b8ec27596b"
+    },
+    {
+      "name": "sys.pb",
+      "sha256": "fe48a7e58c3a06b21079e93da0526f02de8a63b9d08e3468249eebde6967b17f"
+    },
+    {
+      "name": "clusterfuzz_14357",
+      "sha256": "d9bbe8837573821ff3b505e68b0ed18c3193b8096f786e4b7632b160e44e91ca"
+    },
+    {
+      "name": "clusterfuzz_14730",
+      "sha256": "bdf674c136a88137664d22bf366ea3a15ef6c7925a535b1a97b04fdd8b325517"
+    },
+    {
+      "name": "clusterfuzz_14753",
+      "sha256": "e992a4a487aea71875a80fa0577aa2bb1324e14383a70022e81d606396a2fcee"
+    },
+    {
+      "name": "clusterfuzz_14762",
+      "sha256": "cbeec86e06fefc086b9531a9bdb2b35533710627b9e49aeaa53651090fe11d06"
+    },
+    {
+      "name": "clusterfuzz_14767",
+      "sha256": "52aac563f69535cee168ae85804e2a67dc2bbcca52f5c3f8018c7f2e40f4867c"
+    },
+    {
+      "name": "clusterfuzz_14799",
+      "sha256": "edec5220388bee58ce9827c16676c0285c4b4779ecc1bd9957ca0791fd98315f"
+    },
+    {
+      "name": "clusterfuzz_15252",
+      "sha256": "3d6047483cddadbcbedfc828d42135ca25c51ec09bf55be4f7aae7844e24ba32"
+    },
+    {
+      "name": "clusterfuzz_17805",
+      "sha256": "f9eb862fec5ef13ecaf2c90c61bb7c88bc1184682f31383a34a2edcc416e5eaa"
+    },
+    {
+      "name": "clusterfuzz_20215",
+      "sha256": "f5478862ec1a4e006a70bc15283ba9c2d769a5dc4c513ad43aab678b61a4b43a"
+    },
+    {
+      "name": "clusterfuzz_20292",
+      "sha256": "cf2219b9a92fba90ba48e9ec1747e3f8b0d283afda7f56bc4a17fae002ff036c"
+    },
+    {
+      "name": "clusterfuzz_21178",
+      "sha256": "c32f8fab41eeb4928091d9633f6e7b9cb42678ec1f0f1c27239f89e1ba5860ea"
+    },
+    {
+      "name": "clusterfuzz_21890",
+      "sha256": "469f2c24d560fda648d51f803eed28ef0b686fc11bd7801c808f98367dafd090"
+    },
+    {
+      "name": "clusterfuzz_23053",
+      "sha256": "e424e3b4296939ad07465f937981011927869f6d050e7d5ba2af5dd783e2b48f"
+    },
+    {
+      "name": "clusterfuzz_28338",
+      "sha256": "dee9f2a655a163892299479cb2cb9327b686d8ff2f672a6b9b4f44139e901152"
+    },
+    {
+      "name": "clusterfuzz_28766",
+      "sha256": "69f872a397a02e7f50e02b334a23e8346850db0a37c017c2076b7be7cc182c2d"
+    }
+  ]
+}

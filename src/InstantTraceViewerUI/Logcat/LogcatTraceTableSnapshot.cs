@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using InstantTraceViewer;
 using InstantTraceViewer.Adb;
 
@@ -38,7 +38,7 @@ namespace InstantTraceViewerUI.Logcat
 
                 // Prefer the canonical Android AID name for well-known system UIDs; those UIDs are
                 // shared by many packages and the joined package list would be huge and unhelpful.
-                if (LogcatTraceSource.KnownSystemUidNames.TryGetValue(traceRecord.Uid.Value, out var aidName))
+                if (AndroidUid.KnownSystemNames.TryGetValue(traceRecord.Uid.Value, out var aidName))
                 {
                     return $"{traceRecord.Uid.Value} ({aidName})";
                 }
@@ -88,7 +88,7 @@ namespace InstantTraceViewerUI.Logcat
                 {
                     return null;
                 }
-                return LogcatTraceSource.KnownSystemUidNames.TryGetValue(record.Uid.Value, out var aidName) ? aidName : record.PackageName;
+                return AndroidUid.KnownSystemNames.TryGetValue(record.Uid.Value, out var aidName) ? aidName : record.PackageName;
             }
             throw new NotSupportedException();
         }

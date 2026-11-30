@@ -241,7 +241,10 @@ namespace InstantTraceViewerUI
                 int? threadIdColIndex = visibleTraceTable.Schema.GetColumnIndex(visibleTraceTable.Schema.ThreadIdColumn);
                 int? uidColIndex = visibleTraceTable.Schema.GetColumnIndex(visibleTraceTable.Schema.UidColumn);
 
-                _tableClipper.Begin(visibleTraceTable.RowCount);
+                // Every row is a single line of text (newlines are replaced), so the row height is known. Passing it avoids the
+                // clipper measuring the first row, which it does imprecisely once scrolled past ~16.7M pixels (2^24, about 800k
+                // rows) where float positions lose precision (e.g. a 3000 character cell measured as 16 or 18 pixels instead of 17).
+                _tableClipper.Begin(visibleTraceTable.RowCount, ImGui.GetTextLineHeight() + 2 * ImGui.GetStyle().CellPadding.Y);
 
                 // The table clipper seems to start the first row with a Y offset as if it is the second row (possibly so the first row can scroll partially above the header without going negative).
                 // So we need to substract this out of later calls to GetCursorPosY to get a relative position for maintaining scroll to a specific row.
@@ -322,8 +325,8 @@ namespace InstantTraceViewerUI
                                     _lastSelectedFullTableRowIndex = fullTableRowIndex;
                                 }
 
-                                // The list clipper will prevent rows that aren't visible from being processed EXCEPT for the first row, which it always processes
-                                // to determine row height (all rows must have the same height). So we use IsItemVisible to determine if this row item is actually visible.
+                                // The list clipper also processes some rows that aren't visible (e.g. the focused row for keyboard navigation, or
+                                // rows covered by a box selection), so IsItemVisible is used to determine if this row is actually visible.
                                 if (ImGui.IsItemVisible())
                                 {
                                     // Don't bother to scroll to the selected index if it's already in view.
