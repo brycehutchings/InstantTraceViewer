@@ -128,7 +128,7 @@ namespace UnitTests
 
         // trace_processor puts both logcat and TrackEvent log messages (whose message is the first, unnamed value) in android_logs.
         private static bool IsLog(PerfettoRecord record)
-            => record.Source is not (Source.Metadata or Source.TrackEvent or Source.FTrace)
+            => record.Source is not (Source.Metadata or Source.TrackEvent or Source.FTrace or Source.System)
             || (record.Source == Source.TrackEvent && record.NamedValues is [{ Name: null }, ..]);
 
         // trace_processor reports the raw android_LogPriority value.

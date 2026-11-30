@@ -42,6 +42,7 @@ namespace InstantTraceViewer.Perfetto
             public (uint ClockId, long TimestampNs) Time;
             public int Tid;
             public SystracePoint Point;
+            public PerfettoRecord? SystemRecord; // A record for a kernel event instead of a systrace point.
         }
 
         // Identifies the track that a slice begin/end nests on.
@@ -642,16 +643,123 @@ namespace InstantTraceViewer.Perfetto
                 {
                     _pendingFtracePrints.Add(new PendingSystracePoint { Time = time, Tid = tid, Point = point.Value });
                 }
-                else if (e.EventCase == FtraceEvent.EventOneofCase.TaskNewtask)
+                else if (ProcessKernelEvent(e, tid, time) is PerfettoRecord systemRecord)
                 {
-                    _trackTracker.AddThread(e.TaskNewtask.Pid, 0, e.TaskNewtask.Comm, time);
-                }
-                else if (e.EventCase == FtraceEvent.EventOneofCase.TaskRename)
-                {
-                    _trackTracker.AddThread(e.TaskRename.Pid, 0, e.TaskRename.Newcomm, time);
+                    // Held with systrace points so that the same stale data is dropped.
+                    _pendingFtracePrints.Add(new PendingSystracePoint { Time = time, Tid = tid, SystemRecord = systemRecord });
                 }
             }
         }
+
+        private const ulong CloneThread = 0x00010000; // CLONE_THREAD from the kernel's sched.h.
+
+        // Updates process/thread names from kernel events and returns a record for the ones worth showing. Like ETW's kernel
+        // process events, process start/exit are shown as Process begin/end, while threads only update names since they are
+        // too noisy to show.
+        private PerfettoRecord? ProcessKernelEvent(FtraceEvent e, int tid, (uint ClockId, long TimestampNs) time)
+        {
+            switch (e.EventCase)
+            {
+                case FtraceEvent.EventOneofCase.TaskNewtask:
+                    {
+                        // Raised by the parent thread both for new processes (fork) and new threads (clone with CLONE_THREAD).
+                        int newTid = e.TaskNewtask.Pid;
+                        if (newTid <= 0)
+                        {
+                            return null; // Kernel idle tasks created at boot.
+                        }
+
+                        int parentPid = _trackTracker.GetThreadPid(tid, DateTime.MaxValue) ?? 0;
+                        if ((e.TaskNewtask.CloneFlags & CloneThread) != 0)
+                        {
+                            _trackTracker.StartThread(newTid, parentPid, e.TaskNewtask.Comm, time);
+                            return null;
+                        }
+
+                        _trackTracker.StartProcess(newTid, e.TaskNewtask.Comm, time);
+                        List<NamedValue> values = new();
+                        if (parentPid > 0)
+                        {
+                            values.Add(new NamedValue("ParentPid", parentPid));
+                        }
+                        values.Add(new NamedValue("ParentTid", tid));
+                        return SystemRecord("Process", newTid, newTid, EventType.Begin, values.ToArray());
+                    }
+                case FtraceEvent.EventOneofCase.TaskRename:
+                    _trackTracker.AddThread(e.TaskRename.Pid, 0, e.TaskRename.Newcomm, time);
+                    return null;
+                case FtraceEvent.EventOneofCase.SchedProcessExit:
+                    {
+                        // Raised for each thread. The process ends with its main thread (older kernels don't say the tgid).
+                        int exitingTid = e.SchedProcessExit.Pid;
+                        bool isMainThread = e.SchedProcessExit.HasTgid ? e.SchedProcessExit.Tgid == exitingTid : _trackTracker.IsProcess(exitingTid);
+                        return isMainThread ? SystemRecord("Process", exitingTid, exitingTid, EventType.End) : null;
+                    }
+                case FtraceEvent.EventOneofCase.SignalGenerate:
+                    {
+                        // Raised by the sending thread, so the record is for the thread the signal is sent to.
+                        SignalGenerateFtraceEvent signal = e.SignalGenerate;
+                        return SystemRecord("Signal generated", 0, signal.Pid, EventType.None,
+                            [
+                                new NamedValue("Signal", FormatSignal(signal.Sig)),
+                                new NamedValue("SenderTid", tid),
+                                new NamedValue("Result", signal.Result switch
+                                {
+                                    0 => "delivered",
+                                    1 => "ignored",
+                                    2 => "already_pending",
+                                    3 => "overflow_fail",
+                                    4 => "lose_info",
+                                    _ => signal.Result.ToString(CultureInfo.InvariantCulture),
+                                }),
+                                new NamedValue("Group", signal.Group != 0),
+                                new NamedValue("Code", signal.Code),
+                            ]);
+                    }
+                case FtraceEvent.EventOneofCase.SignalDeliver:
+                    return SystemRecord("Signal delivered", 0, tid, EventType.None,
+                        [
+                            new NamedValue("Signal", FormatSignal(e.SignalDeliver.Sig)),
+                            new NamedValue("Code", e.SignalDeliver.Code),
+                            new NamedValue("SaFlags", $"0x{e.SignalDeliver.SaFlags:X}"),
+                        ]);
+                case FtraceEvent.EventOneofCase.MarkVictim:
+                    // The kernel's OOM killer chose this process.
+                    return SystemRecord("OOM kill", e.MarkVictim.Pid, e.MarkVictim.Pid, EventType.None);
+                case FtraceEvent.EventOneofCase.LowmemoryKill:
+                    // The in-kernel low memory killer, used before Android's lmkd.
+                    return SystemRecord("Low memory kill", e.LowmemoryKill.Pid, e.LowmemoryKill.Pid, EventType.None,
+                        [
+                            new NamedValue("Comm", e.LowmemoryKill.Comm),
+                            new NamedValue("Free", e.LowmemoryKill.Free),
+                            new NamedValue("PagecacheSize", e.LowmemoryKill.PagecacheSize),
+                            new NamedValue("PagecacheLimit", e.LowmemoryKill.PagecacheLimit),
+                        ]);
+                case FtraceEvent.EventOneofCase.SuspendResume:
+                    {
+                        // Like trace_processor, the slice is named "action(val)", except timekeeping_freeze whose value is the
+                        // CPU, which can differ between its begin and end.
+                        string action = e.SuspendResume.Action;
+                        int value = action == "timekeeping_freeze" ? 0 : e.SuspendResume.Val;
+                        return SystemRecord($"{action}({value})", 0, tid, e.SuspendResume.Start != 0 ? EventType.Begin : EventType.End);
+                    }
+                default:
+                    return null;
+            }
+        }
+
+        private static PerfettoRecord SystemRecord(string name, int pid, int tid, EventType type, NamedValue[] namedValues = null)
+            => new PerfettoRecord { Source = Source.System, Name = name, Pid = pid, Tid = tid, Type = type, Priority = Priority.Info, NamedValues = namedValues };
+
+        private static readonly string[] SignalNames =
+        [
+            null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV",
+            "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+            "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+        ];
+
+        private static string FormatSignal(int signal)
+            => signal > 0 && signal < SignalNames.Length ? $"{SignalNames[signal]} ({signal})" : signal.ToString(CultureInfo.InvariantCulture);
 
         // The flag values are defined by the msm-google kernel.
         private static SystracePoint? ParseZeroEvent(ZeroFtraceEvent zero)
@@ -690,9 +798,28 @@ namespace InstantTraceViewer.Perfetto
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                if (pending.SystemRecord is PerfettoRecord systemRecord)
+                {
+                    pendingRecords.Add(new PendingRecord { Record = systemRecord, Time = pending.Time, NameResolution = NameResolution.PidTid });
+                    continue;
+                }
+
                 if (_systraceParser.TryCreateRecord(pending.Point, pending.Tid, out PerfettoRecord record))
                 {
                     pendingRecords.Add(new PendingRecord { Record = record, Time = pending.Time, NameResolution = NameResolution.PidTid });
+                }
+
+                // Android's lmkd reports kills by setting this counter to the killed pid. Like trace_processor, it is also shown
+                // like the kernel's low memory kills.
+                if (pending.Point is { Phase: 'C', Name: "kill_one_process", Value: > 0 and <= int.MaxValue })
+                {
+                    int killedPid = (int)pending.Point.Value;
+                    pendingRecords.Add(new PendingRecord
+                    {
+                        Record = SystemRecord("Low memory kill", killedPid, killedPid, EventType.None, [new NamedValue("Killer", "lmkd")]),
+                        Time = pending.Time,
+                        NameResolution = NameResolution.PidTid,
+                    });
                 }
             }
         }

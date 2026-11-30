@@ -501,6 +501,80 @@ namespace UnitTests
         }
 
         [TestMethod]
+        public void ProcessLifetimeAndNamesFromKernelEvents()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket
+            {
+                Timestamp = 50000,
+                ProcessTree = new ProcessTree { Processes = { new ProcessTree.Types.Process { Pid = 10, Cmdline = { "zygote64" } }, new ProcessTree.Types.Process { Pid = 20, Cmdline = { "old" } } } },
+            });
+            processor.ProcessPacket(KernelEventsPacket(
+                new FtraceEvent { Timestamp = 100000, Pid = 10, TaskNewtask = new TaskNewtaskFtraceEvent { Pid = 20, Comm = "zygote64", CloneFlags = 0 } },
+                new FtraceEvent { Timestamp = 110000, Pid = 20, TaskRename = new TaskRenameFtraceEvent { Pid = 20, Newcomm = "com.app" } },
+                new FtraceEvent { Timestamp = 115000, Pid = 20, TaskNewtask = new TaskNewtaskFtraceEvent { Pid = 21, Comm = "worker", CloneFlags = 0x10000 } },
+                new FtraceEvent { Timestamp = 120000, Pid = 21, Print = new PrintFtraceEvent { Buf = "I|20|A" } },
+                new FtraceEvent { Timestamp = 130000, Pid = 21, SchedProcessExit = new SchedProcessExitFtraceEvent { Pid = 21, Tgid = 20 } },
+                new FtraceEvent { Timestamp = 140000, Pid = 20, SchedProcessExit = new SchedProcessExitFtraceEvent { Pid = 20, Tgid = 20 } }));
+
+            var records = processor.TakeRecords();
+
+            CollectionAssert.AreEqual(new[] { "Process", "A", "Process" }, records.Select(r => r.Name).ToArray(), "Only processes, not threads, are shown starting and exiting.");
+            PerfettoRecord start = records[0], instant = records[1], exit = records[2];
+            Assert.AreEqual((Source.System, EventType.Begin, 20, 20, "zygote64"), (start.Source, start.Type, start.Pid, start.Tid, start.ProcessName), "The name of the reused pid's earlier process isn't used.");
+            Assert.AreEqual("ParentPid:10 ParentTid:10", NamedValue.GetCollectionString(start.NamedValues, allowMultiline: false));
+            Assert.AreEqual(("com.app", "worker"), (instant.ProcessName, instant.ThreadName), "Renaming the main thread renames the process.");
+            Assert.AreEqual((Source.System, EventType.End, 20), (exit.Source, exit.Type, exit.Pid));
+        }
+
+        [TestMethod]
+        public void ProcessNameFromProcessTreeIsPreferredOverMainThreadName()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(KernelEventsPacket(
+                new FtraceEvent { Timestamp = 100000, Pid = 10, TaskNewtask = new TaskNewtaskFtraceEvent { Pid = 20, Comm = "zygote64" } },
+                new FtraceEvent { Timestamp = 110000, Pid = 20, TaskRename = new TaskRenameFtraceEvent { Pid = 20, Newcomm = "com.example.ap" } },
+                new FtraceEvent { Timestamp = 120000, Pid = 20, Print = new PrintFtraceEvent { Buf = "I|20|A" } }));
+            // Scanned after the process started, so it still describes the process.
+            processor.ProcessPacket(new TracePacket { Timestamp = 200000, ProcessTree = new ProcessTree { Processes = { new ProcessTree.Types.Process { Pid = 20, Cmdline = { "com.example.app" } } } } });
+
+            Assert.AreEqual("com.example.app", processor.TakeRecords().Single(r => r.Name == "A").ProcessName);
+        }
+
+        [TestMethod]
+        public void SignalsKillsAndSuspendResumeFromKernelEvents()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(KernelEventsPacket(
+                new FtraceEvent { Timestamp = 100000, Pid = 30, SignalGenerate = new SignalGenerateFtraceEvent { Pid = 20, Sig = 9, Result = 0 } },
+                new FtraceEvent { Timestamp = 110000, Pid = 20, SignalDeliver = new SignalDeliverFtraceEvent { Sig = 9 } },
+                new FtraceEvent { Timestamp = 120000, Pid = 40, MarkVictim = new MarkVictimFtraceEvent { Pid = 21 } },
+                new FtraceEvent { Timestamp = 130000, Pid = 50, Print = new PrintFtraceEvent { Buf = "C|50|kill_one_process|22" } },
+                new FtraceEvent { Timestamp = 140000, Pid = 60, SuspendResume = new SuspendResumeFtraceEvent { Action = "suspend_enter", Val = 3, Start = 1 } },
+                new FtraceEvent { Timestamp = 150000, Pid = 60, SuspendResume = new SuspendResumeFtraceEvent { Action = "suspend_enter", Val = 3, Start = 0 } }));
+
+            var records = processor.TakeRecords();
+
+            CollectionAssert.AreEqual(
+                new[] { "Signal generated", "Signal delivered", "OOM kill", "kill_one_process", "Low memory kill", "suspend_enter(3)", "suspend_enter(3)" },
+                records.Select(r => r.Name).ToArray());
+            Assert.AreEqual((20, "Signal:SIGKILL (9) SenderTid:30 Result:delivered Group:False Code:0"), (records[0].Tid, NamedValue.GetCollectionString(records[0].NamedValues, allowMultiline: false)));
+            Assert.AreEqual((21, 22), (records[2].Pid, records[4].Pid), "Kills are shown for the killed process.");
+            Assert.AreEqual(EventType.Counter, records[3].Type, "Like trace_processor, lmkd's counter is still shown.");
+            CollectionAssert.AreEqual(new[] { EventType.Begin, EventType.End }, records.Skip(5).Select(r => r.Type).ToArray());
+        }
+
+        private static TracePacket KernelEventsPacket(params FtraceEvent[] events)
+        {
+            var bundle = new FtraceEventBundle();
+            bundle.Event.Add(events);
+            return new TracePacket { FtraceEvents = bundle };
+        }
+
+        [TestMethod]
         public void AndroidLogArgsAndUnspecifiedPriority()
         {
             var processor = new PerfettoPacketProcessor();

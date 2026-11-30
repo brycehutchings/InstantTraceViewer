@@ -6,6 +6,9 @@ namespace InstantTraceViewer.Perfetto
 
         TrackEvent,
         FTrace,
+
+        // Process lifetime, signals, memory kills and suspend/resume, mostly from kernel (ftrace) events.
+        System,
         LogcatDefault,
         LogcatRadio,
         LogcatEvents,
