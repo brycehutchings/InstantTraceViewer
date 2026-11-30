@@ -452,6 +452,38 @@ namespace UnitTests
         }
 
         [TestMethod]
+        public void UidsComeFromProcessTreeAndLogcat()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket { PackagesList = new PackagesList { Packages = { new PackagesList.Types.PackageInfo { Name = "com.example", Uid = 10057 } } } });
+            processor.ProcessPacket(new TracePacket
+            {
+                Timestamp = 100,
+                ProcessTree = new ProcessTree
+                {
+                    Processes =
+                    {
+                        new ProcessTree.Types.Process { Pid = 10, Cmdline = { "app" }, Uid = 10057 },
+                        new ProcessTree.Types.Process { Pid = 11, Cmdline = { "other" }, Uid = 1010058 }, // User 10's app 58.
+                        new ProcessTree.Types.Process { Pid = 12, Cmdline = { "sys" }, Uid = 1000 },
+                    },
+                },
+            });
+            processor.ProcessPacket(FtracePrintPacket((150, 10, "I|10|A"), (151, 11, "I|11|B"), (152, 12, "I|12|C"), (153, 13, "I|13|Unknown")));
+            var logEvent = new AndroidLogPacket.Types.LogEvent { Pid = 99, Uid = 1010057, Tag = "Log", Message = "m", Timestamp = RealtimeOffset + 200 };
+            processor.ProcessPacket(new TracePacket { AndroidLog = new AndroidLogPacket { Events = { logEvent } } });
+
+            var records = processor.TakeRecords().ToDictionary(r => r.Name);
+
+            Assert.AreEqual((10057, "com.example"), (records["A"].Uid, records["A"].UidName));
+            Assert.AreEqual((1010058, "u10_a58"), (records["B"].Uid, records["B"].UidName));
+            Assert.AreEqual((1000, "system"), (records["C"].Uid, records["C"].UidName));
+            Assert.IsNull(records["Unknown"].Uid);
+            Assert.AreEqual((1010057, "com.example"), (records["Log"].Uid, records["Log"].UidName), "Logcat messages have their own UID.");
+        }
+
+        [TestMethod]
         public void AndroidLogArgsAndUnspecifiedPriority()
         {
             var processor = new PerfettoPacketProcessor();

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using Google.Protobuf;
+using InstantTraceViewer.Adb;
 using Perfetto.Protos;
 
 namespace InstantTraceViewer.Perfetto
@@ -55,6 +56,8 @@ namespace InstantTraceViewer.Perfetto
         private readonly SystraceParser _systraceParser = new();
         private readonly Dictionary<uint, PacketSequenceState> _sequenceStates = new();
         private readonly Dictionary<SliceTrackKey, Stack<string>> _openSlices = new();
+        private readonly Dictionary<uint, SortedSet<string>> _packageNamesByAppId = new();
+        private readonly Dictionary<int, string> _uidNames = new();
 
         // The resolved timestamp of the packet currently being processed.
         private (uint ClockId, long TimestampNs)? _currentPacketTime;
@@ -212,6 +215,9 @@ namespace InstantTraceViewer.Perfetto
                     break;
                 case TracePacket.DataOneofCase.ProcessTree:
                     _trackTracker.AddProcessTree(packet.ProcessTree, _currentPacketTime);
+                    break;
+                case TracePacket.DataOneofCase.PackagesList:
+                    ProcessPackagesList(packet.PackagesList);
                     break;
                 case TracePacket.DataOneofCase.TrackDescriptor:
                     _trackTracker.AddTrackDescriptor(packet.TrackDescriptor, _currentPacketTime);
@@ -442,9 +448,50 @@ namespace InstantTraceViewer.Perfetto
 
                 record.ProcessName = record.Pid > 0 ? _trackTracker.GetProcessName(record.Pid, record.Timestamp) : null;
                 record.ThreadName = record.Tid > 0 ? _trackTracker.GetThreadName(record.Tid, record.Timestamp) : null;
+
+                // Logcat messages have their own UID. Otherwise it comes from the process tree (linux.process_stats).
+                record.Uid ??= record.Pid > 0 ? _trackTracker.GetProcessUid(record.Pid, record.Timestamp) : null;
             }
 
+            record.UidName = record.Uid.HasValue ? GetUidName(record.Uid.Value) : null;
             return record;
+        }
+
+        private string GetUidName(int uid)
+        {
+            if (!_uidNames.TryGetValue(uid, out string name))
+            {
+                // Like logcat windows, system UIDs (shared by many packages) are shown by their AID name, and apps by
+                // their package names when the trace has them (android.packages_list).
+                uint appId = AndroidUid.GetAppId((uint)uid);
+                bool isKnownSystemUid = appId < 10000 && AndroidUid.KnownSystemNames.ContainsKey(appId);
+                name = !isKnownSystemUid && _packageNamesByAppId.TryGetValue(appId, out SortedSet<string> packageNames)
+                    ? string.Join(", ", packageNames)
+                    : AndroidUid.FormatUserName((uint)uid);
+                _uidNames.Add(uid, name);
+            }
+
+            return name;
+        }
+
+        private void ProcessPackagesList(PackagesList packagesList)
+        {
+            foreach (var package in packagesList.Packages)
+            {
+                if (package.HasName && package.HasUid)
+                {
+                    uint appId = AndroidUid.GetAppId((uint)package.Uid);
+                    if (!_packageNamesByAppId.TryGetValue(appId, out SortedSet<string> names))
+                    {
+                        names = new SortedSet<string>(StringComparer.Ordinal);
+                        _packageNamesByAppId.Add(appId, names);
+                    }
+
+                    names.Add(package.Name);
+                }
+            }
+
+            _uidNames.Clear();
         }
 
         private static void ResolveTrackCounter(ref PerfettoRecord record, in PendingRecord pendingRecord, TrackTracker.ResolvedTrack? track)
@@ -965,6 +1012,7 @@ namespace InstantTraceViewer.Perfetto
                 };
                 record.Pid = evt.HasPid ? evt.Pid : 0;
                 record.Tid = evt.HasTid ? evt.Tid : 0;
+                record.Uid = evt.HasUid ? evt.Uid : null;
 
                 // Binary "events" buffer entries have arguments instead of a message.
                 List<NamedValue> namedValues = new();

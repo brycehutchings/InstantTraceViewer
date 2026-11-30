@@ -12,6 +12,7 @@ namespace InstantTraceViewerUI.Perfetto
     {
         public static readonly TraceSourceSchemaColumn ColumnProcess = new TraceSourceSchemaColumn { Name = "Process", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnThread = new TraceSourceSchemaColumn { Name = "Thread", DefaultColumnSize = 3.75f };
+        public static readonly TraceSourceSchemaColumn ColumnUid = new TraceSourceSchemaColumn { Name = "Uid", DefaultColumnSize = 5.00f };
         public static readonly TraceSourceSchemaColumn ColumnSource = new TraceSourceSchemaColumn { Name = "Source", DefaultColumnSize = 3.75f };
         public static readonly TraceSourceSchemaColumn ColumnName = new TraceSourceSchemaColumn { Name = "Name", DefaultColumnSize = 8.75f };
         public static readonly TraceSourceSchemaColumn ColumnType = new TraceSourceSchemaColumn { Name = "Type", DefaultColumnSize = 3.75f };
@@ -22,13 +23,14 @@ namespace InstantTraceViewerUI.Perfetto
 
         internal static readonly TraceTableSchema Schema = new TraceTableSchema
         {
-            Columns = [ColumnProcess, ColumnThread, ColumnSource, ColumnName, ColumnType, ColumnCategory, ColumnPriority, ColumnTime, ColumnData],
+            Columns = [ColumnProcess, ColumnThread, ColumnUid, ColumnSource, ColumnName, ColumnType, ColumnCategory, ColumnPriority, ColumnTime, ColumnData],
             TimestampColumn = ColumnTime,
             ProviderColumn = ColumnSource,
             UnifiedLevelColumn = ColumnPriority,
             UnifiedOpcodeColumn = ColumnType,
             ProcessIdColumn = ColumnProcess,
             ThreadIdColumn = ColumnThread,
+            UidColumn = ColumnUid,
             NameColumn = ColumnName,
         };
 

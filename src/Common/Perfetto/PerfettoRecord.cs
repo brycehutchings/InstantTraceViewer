@@ -40,6 +40,10 @@ namespace InstantTraceViewer.Perfetto
         public string ProcessName;
         public int Tid;
         public string ThreadName;
+
+        // The Android (Linux) user ID of the process, and its display name (system UID name, package names or user name).
+        public int? Uid;
+        public string UidName;
         public string Name;
         public Source Source;
         public EventType Type;

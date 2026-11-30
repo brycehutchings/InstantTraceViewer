@@ -58,46 +58,6 @@ namespace InstantTraceViewerUI.Logcat
         private readonly ConcurrentDictionary<int, string> _processNames = new ConcurrentDictionary<int, string>();
         private readonly ConcurrentDictionary<uint, string> _uidPackageNames = new ConcurrentDictionary<uint, string>();
 
-        // Well-known Android UIDs (AIDs) from android_filesystem_config.h. These are shared across
-        // many system packages (sharedUserId), so listing every package under them is noise -- we
-        // display the canonical AID name instead. Applies only to UIDs below FIRST_APPLICATION_UID
-        // (10000); user-installed apps always use their package name.
-        internal static readonly IReadOnlyDictionary<uint, string> KnownSystemUidNames = new Dictionary<uint, string>
-        {
-            [0] = "root",
-            [1000] = "system",
-            [1001] = "radio",
-            [1002] = "bluetooth",
-            [1003] = "graphics",
-            [1004] = "input",
-            [1005] = "audio",
-            [1006] = "camera",
-            [1007] = "log",
-            [1009] = "mount",
-            [1010] = "wifi",
-            [1011] = "adb",
-            [1013] = "media",
-            [1014] = "dhcp",
-            [1019] = "drm",
-            [1020] = "mdnsr",
-            [1021] = "gps",
-            [1023] = "media_rw",
-            [1024] = "mtp",
-            [1027] = "nfc",
-            [1036] = "logd",
-            [1041] = "audioserver",
-            [1046] = "mediacodec",
-            [1047] = "cameraserver",
-            [1053] = "webview_zygote",
-            [1058] = "tombstoned",
-            [1066] = "statsd",
-            [1067] = "incidentd",
-            [1069] = "lmkd",
-            [1073] = "network_stack",
-            [2000] = "shell",
-            [9999] = "nobody",
-        };
-
         public LogcatTraceSource(AdbClient adbClient, AdbDevice device)
         {
             _adbClient = adbClient;

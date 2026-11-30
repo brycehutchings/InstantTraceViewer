@@ -17,6 +17,7 @@ namespace InstantTraceViewer.Perfetto
             public DateTime? ResolvedTime;
             public int Pid;
             public string Name;
+            public int? Uid; // Only for processes.
         }
 
         // Matches trace_processor's limit on the number of ancestors a track can have.
@@ -63,7 +64,7 @@ namespace InstantTraceViewer.Perfetto
             {
                 if (process.HasPid)
                 {
-                    AddProcess(process.Pid, process.Cmdline.FirstOrDefault(), time);
+                    AddProcess(process.Pid, process.Cmdline.FirstOrDefault(), time, process.HasUid ? process.Uid : null);
                 }
             }
 
@@ -76,11 +77,11 @@ namespace InstantTraceViewer.Perfetto
             }
         }
 
-        public void AddProcess(int pid, string name, (uint ClockId, long TimestampNs)? time)
+        public void AddProcess(int pid, string name, (uint ClockId, long TimestampNs)? time, int? uid = null)
         {
-            if (pid > 0 && !string.IsNullOrEmpty(name))
+            if (pid > 0 && (!string.IsNullOrEmpty(name) || uid.HasValue))
             {
-                AddEntry(_processNames, pid, new NameEntry { Time = time, Pid = pid, Name = name });
+                AddEntry(_processNames, pid, new NameEntry { Time = time, Pid = pid, Name = string.IsNullOrEmpty(name) ? null : name, Uid = uid });
             }
         }
 
@@ -102,7 +103,7 @@ namespace InstantTraceViewer.Perfetto
 
             // Avoid unbounded growth from periodically re-emitted descriptors and process trees.
             NameEntry last = entries.Count > 0 ? entries[^1] : null;
-            if (last != null && last.Name == entry.Name && (last.Pid == entry.Pid || entry.Pid == 0))
+            if (last != null && last.Name == entry.Name && (last.Pid == entry.Pid || entry.Pid == 0) && (last.Uid == entry.Uid || entry.Uid == null))
             {
                 return;
             }
@@ -201,6 +202,8 @@ namespace InstantTraceViewer.Perfetto
 
         public string GetProcessName(int pid, DateTime time) => FindEntry(_processNames, pid, time, requireName: true)?.Name;
 
+        public int? GetProcessUid(int pid, DateTime time) => FindEntry(_processNames, pid, time, requireName: false, requireUid: true)?.Uid;
+
         public string GetThreadName(int tid, DateTime time) => FindEntry(_threadNames, tid, time, requireName: true)?.Name;
 
         public int? GetThreadPid(int tid, DateTime time)
@@ -211,7 +214,7 @@ namespace InstantTraceViewer.Perfetto
 
         // Returns the latest entry observed at or before the time, or else the earliest entry (e.g. a process tree scanned
         // shortly after the trace started describes processes that were already running).
-        private NameEntry FindEntry(Dictionary<int, List<NameEntry>> entriesById, int id, DateTime time, bool requireName, bool requirePid = false)
+        private NameEntry FindEntry(Dictionary<int, List<NameEntry>> entriesById, int id, DateTime time, bool requireName, bool requirePid = false, bool requireUid = false)
         {
             if (!entriesById.TryGetValue(id, out var entries))
             {
@@ -221,7 +224,7 @@ namespace InstantTraceViewer.Perfetto
             NameEntry best = null, earliest = null;
             foreach (var entry in entries)
             {
-                if ((requireName && entry.Name == null) || (requirePid && entry.Pid <= 0))
+                if ((requireName && entry.Name == null) || (requirePid && entry.Pid <= 0) || (requireUid && entry.Uid == null))
                 {
                     continue;
                 }
