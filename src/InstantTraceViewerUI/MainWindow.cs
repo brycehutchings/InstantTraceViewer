@@ -32,6 +32,9 @@ namespace InstantTraceViewerUI
         private IReadOnlyList<AdbDevice> _adbDevices = null;
         private Exception _adbDevicesException = null;
 
+        // Real-time Logcat and Perfetto sessions are opened on this device, chosen in either menu's device picker.
+        private string _selectedAdbDeviceSerial;
+
         record class MessageBoxData(string Message, string Title, bool IsError);
         private bool _messageBoxDoPopup = false;
         private MessageBoxData? _messageBox = null;
@@ -481,71 +484,25 @@ namespace InstantTraceViewerUI
                     ImGui.EndMenu();
                 }
 
-                ImGui.SetNextItemShortcut((int)(ImGuiKey.A | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
-                if (ImGui.BeginMenu("Android"))
+                ImGui.SetNextItemShortcut((int)(ImGuiKey.L | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
+                if (ImGui.BeginMenu("Logcat"))
                 {
-                    StartAdbDeviceTracking();
+                    AdbDevice selectedDevice = GetSelectedAdbDevice();
 
-                    if (_adbDevicesException != null)
+                    if (ImGui.MenuItem("Open real-time", "", false, selectedDevice != null))
                     {
-                        // TODO: See if adb.exe is in the PATH and offer to start the server.
-                        ImGui.TextUnformatted($"ADB error: {_adbDevicesException.Message}");
-                    }
-                    else if (_adbDevices == null)
-                    {
-                        ImGui.TextUnformatted("Connecting...");
-                    }
-                    else if (_adbDevices.Count == 0)
-                    {
-                        ImGui.TextUnformatted("No devices found");
-                    }
-
-                    foreach (var device in _adbDevices ?? Array.Empty<AdbDevice>())
-                    {
-                        if (ImGui.BeginMenu($"{device.Codename} {device.Model} {device.Serial}"))
+                        try
                         {
-                            if (ImGui.MenuItem("Open logcat"))
-                            {
-                                try
-                                {
-                                    var logcatTraceSource = new Logcat.LogcatTraceSource(_adbClient, device);
-                                    _windows.Add(new LogViewerWindow(logcatTraceSource));
-                                }
-                                catch (Exception ex)
-                                {
-                                    ShowMessageBox($"Failed to open logcat: {ex.Message}", "Error", isError: true);
-                                }
-                            }
-
-                            if (ImGui.MenuItem("Open Perfetto live session from config..."))
-                            {
-                                // TODO: This blocks the render thread
-                                string file = FileDialog.OpenFile($"Perfetto trace config ({PerfettoConfigFileFilter})|{PerfettoConfigFileFilter}",
-                                    Settings.PerfettoConfigOpenLocation);
-                                if (!string.IsNullOrEmpty(file))
-                                {
-                                    Settings.PerfettoConfigOpenLocation = Path.GetDirectoryName(file);
-                                    OpenLivePerfettoSession(device, file);
-                                }
-                            }
-
-                            IReadOnlyList<string> perfettoConfigMru = Settings.GetRecentlyOpenedPerfettoConfig();
-                            if (perfettoConfigMru.Count > 0 && ImGui.BeginMenu("Recent Perfetto configs (live)"))
-                            {
-                                foreach (var file in perfettoConfigMru)
-                                {
-                                    if (ImGui.MenuItem(file))
-                                    {
-                                        OpenLivePerfettoSession(device, file);
-                                    }
-                                }
-
-                                ImGui.EndMenu();
-                            }
-
-                            ImGui.EndMenu();
+                            var logcatTraceSource = new Logcat.LogcatTraceSource(_adbClient, selectedDevice);
+                            _windows.Add(new LogViewerWindow(logcatTraceSource));
+                        }
+                        catch (Exception ex)
+                        {
+                            ShowMessageBox($"Failed to open logcat: {ex.Message}", "Error", isError: true);
                         }
                     }
+
+                    DrawAdbDevicePicker(selectedDevice);
 
                     ImGui.EndMenu();
                 }
@@ -553,6 +510,8 @@ namespace InstantTraceViewerUI
                 ImGui.SetNextItemShortcut((int)(ImGuiKey.P | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
                 if (ImGui.BeginMenu("Perfetto"))
                 {
+                    AdbDevice selectedDevice = GetSelectedAdbDevice();
+
                     if (ImGui.MenuItem($"Open Perfetto capture..."))
                     {
                         // TODO: This blocks the render thread
@@ -574,6 +533,34 @@ namespace InstantTraceViewerUI
                         }
                     }
 
+                    if (ImGui.MenuItem("Open real-time from config file...", "", false, selectedDevice != null))
+                    {
+                        // TODO: This blocks the render thread
+                        string file = FileDialog.OpenFile($"Perfetto trace config ({PerfettoConfigFileFilter})|{PerfettoConfigFileFilter}",
+                            Settings.PerfettoConfigOpenLocation);
+                        if (!string.IsNullOrEmpty(file))
+                        {
+                            Settings.PerfettoConfigOpenLocation = Path.GetDirectoryName(file);
+                            OpenLivePerfettoSession(selectedDevice, file);
+                        }
+                    }
+
+                    IReadOnlyList<string> perfettoConfigMru = Settings.GetRecentlyOpenedPerfettoConfig();
+                    if (perfettoConfigMru.Count > 0 && ImGui.BeginMenu("Recent config files (real-time)", selectedDevice != null))
+                    {
+                        foreach (var file in perfettoConfigMru)
+                        {
+                            if (ImGui.MenuItem(file))
+                            {
+                                OpenLivePerfettoSession(selectedDevice, file);
+                            }
+                        }
+
+                        ImGui.EndMenu();
+                    }
+
+                    DrawAdbDevicePicker(selectedDevice);
+
                     ImGui.EndMenu();
                 }
 
@@ -589,6 +576,57 @@ namespace InstantTraceViewerUI
 
                 ImGui.EndMainMenuBar();
             }
+        }
+
+        // Returns the selected device if it is connected. If no connected device is selected and only one is connected,
+        // that device is selected.
+        private AdbDevice GetSelectedAdbDevice()
+        {
+            StartAdbDeviceTracking();
+
+            // Updated by a background thread.
+            IReadOnlyList<AdbDevice> devices = _adbDevices ?? Array.Empty<AdbDevice>();
+            AdbDevice selectedDevice = devices.FirstOrDefault(d => d.Serial == _selectedAdbDeviceSerial);
+            if (selectedDevice == null && devices.Count == 1)
+            {
+                selectedDevice = devices[0];
+                _selectedAdbDeviceSerial = selectedDevice.Serial;
+            }
+
+            return selectedDevice;
+        }
+
+        private void DrawAdbDevicePicker(AdbDevice selectedDevice)
+        {
+            ImGui.SeparatorText("Android device");
+
+            // Updated by a background thread.
+            IReadOnlyList<AdbDevice> devices = _adbDevices;
+            Exception devicesException = _adbDevicesException;
+            if (devicesException != null)
+            {
+                // TODO: See if adb.exe is in the PATH and offer to start the server.
+                ImGui.TextDisabled($"ADB error: {devicesException.Message}");
+            }
+            else if (devices == null)
+            {
+                ImGui.TextDisabled("Connecting...");
+            }
+            else if (devices.Count == 0)
+            {
+                ImGui.TextDisabled("No devices found");
+            }
+
+            // Keep the menu open so it's clear which device was selected.
+            ImGui.PushItemFlag(ImGuiItemFlags.AutoClosePopups, false);
+            foreach (var device in devices ?? Array.Empty<AdbDevice>())
+            {
+                if (ImGui.MenuItem($"{device.Codename} {device.Model} {device.Serial}", "", device.Serial == selectedDevice?.Serial))
+                {
+                    _selectedAdbDeviceSerial = device.Serial;
+                }
+            }
+            ImGui.PopItemFlag();
         }
 
         private void OpenLivePerfettoSession(AdbDevice device, string configFile)
