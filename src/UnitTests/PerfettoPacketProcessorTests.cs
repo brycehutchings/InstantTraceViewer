@@ -484,6 +484,23 @@ namespace UnitTests
         }
 
         [TestMethod]
+        public void TrackEventUidComesFromProducerOfSameProcess()
+        {
+            var processor = new PerfettoPacketProcessor();
+            processor.ProcessPacket(ClockSnapshotPacket(1));
+            processor.ProcessPacket(new TracePacket { TrackDescriptor = new TrackDescriptor { Uuid = 1, Process = new ProcessDescriptor { Pid = 10 } } });
+            processor.ProcessPacket(new TracePacket { TrackDescriptor = new TrackDescriptor { Uuid = 2, Process = new ProcessDescriptor { Pid = 20 } } });
+            processor.ProcessPacket(new TracePacket { Timestamp = 10, TrustedPid = 10, TrustedUid = 10057, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "Own", TrackUuid = 1 } });
+            // A producer can emit events attributed to another process, whose UID may differ.
+            processor.ProcessPacket(new TracePacket { Timestamp = 20, TrustedPid = 10, TrustedUid = 10057, TrackEvent = new TrackEvent { Type = TrackEvent.Types.Type.Instant, Name = "Other", TrackUuid = 2 } });
+
+            var records = processor.TakeRecords().ToDictionary(r => r.Name);
+
+            Assert.AreEqual((10057, "u0_a57"), (records["Own"].Uid, records["Own"].UidName));
+            Assert.IsNull(records["Other"].Uid);
+        }
+
+        [TestMethod]
         public void AndroidLogArgsAndUnspecifiedPriority()
         {
             var processor = new PerfettoPacketProcessor();

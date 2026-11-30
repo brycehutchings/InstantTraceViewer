@@ -34,6 +34,7 @@ namespace InstantTraceViewer.Perfetto
             public ulong TrackUuid;
             public bool IsTrackCounter; // The name, unit and multiplier come from the counter track.
             public double CounterValue;
+            public (int Pid, int Uid)? Producer; // The process that wrote the track event, as stamped by the tracing service.
         }
 
         private struct PendingSystracePoint
@@ -61,6 +62,7 @@ namespace InstantTraceViewer.Perfetto
 
         // The resolved timestamp of the packet currently being processed.
         private (uint ClockId, long TimestampNs)? _currentPacketTime;
+        private (int Pid, int Uid)? _currentTrackEventProducer;
         private long? _earliestBootTimestampNs;
 
         private List<PendingRecord> _pendingRecords = new();
@@ -229,7 +231,9 @@ namespace InstantTraceViewer.Perfetto
                     _trackTracker.AddThreadDescriptor(packet.ThreadDescriptor, _currentPacketTime);
                     break;
                 case TracePacket.DataOneofCase.TrackEvent:
+                    _currentTrackEventProducer = packet.HasTrustedPid && packet.HasTrustedUid ? (packet.TrustedPid, packet.TrustedUid) : null;
                     ProcessTrackEvent(packet.TrackEvent, sequenceState);
+                    _currentTrackEventProducer = null;
                     break;
                 case TracePacket.DataOneofCase.AndroidLog:
                     ProcessAndroidLog(packet.AndroidLog);
@@ -449,7 +453,13 @@ namespace InstantTraceViewer.Perfetto
                 record.ProcessName = record.Pid > 0 ? _trackTracker.GetProcessName(record.Pid, record.Timestamp) : null;
                 record.ThreadName = record.Tid > 0 ? _trackTracker.GetThreadName(record.Tid, record.Timestamp) : null;
 
-                // Logcat messages have their own UID. Otherwise it comes from the process tree (linux.process_stats).
+                // Logcat messages have their own UID. Track events are usually emitted by their own process, whose UID the
+                // tracing service stamps on each packet. Otherwise it comes from the process tree (linux.process_stats).
+                if (!record.Uid.HasValue && pendingRecord.Producer is (int producerPid, int producerUid) && producerPid == record.Pid)
+                {
+                    record.Uid = producerUid;
+                }
+
                 record.Uid ??= record.Pid > 0 ? _trackTracker.GetProcessUid(record.Pid, record.Timestamp) : null;
             }
 
@@ -475,20 +485,26 @@ namespace InstantTraceViewer.Perfetto
         }
 
         private void ProcessPackagesList(PackagesList packagesList)
-        {
-            foreach (var package in packagesList.Packages)
-            {
-                if (package.HasName && package.HasUid)
-                {
-                    uint appId = AndroidUid.GetAppId((uint)package.Uid);
-                    if (!_packageNamesByAppId.TryGetValue(appId, out SortedSet<string> names))
-                    {
-                        names = new SortedSet<string>(StringComparer.Ordinal);
-                        _packageNamesByAppId.Add(appId, names);
-                    }
+            => AddPackages(packagesList.Packages
+                .Where(package => package.HasName && package.HasUid)
+                .Select(package => new AdbPackage { PackageName = package.Name, Uid = (uint)package.Uid }));
 
-                    names.Add(package.Name);
+        /// <summary>
+        /// Adds the package names that app UIDs are shown with, like the android.packages_list data source does. Live sessions
+        /// without that data source use this to get them from the device, like logcat windows do.
+        /// </summary>
+        public void AddPackages(IEnumerable<AdbPackage> packages)
+        {
+            foreach (var package in packages)
+            {
+                uint appId = AndroidUid.GetAppId(package.Uid);
+                if (!_packageNamesByAppId.TryGetValue(appId, out SortedSet<string> names))
+                {
+                    names = new SortedSet<string>(StringComparer.Ordinal);
+                    _packageNamesByAppId.Add(appId, names);
                 }
+
+                names.Add(package.PackageName);
             }
 
             _uidNames.Clear();
@@ -547,6 +563,7 @@ namespace InstantTraceViewer.Perfetto
                 Time = time ?? _currentPacketTime,
                 NameResolution = nameResolution,
                 TrackUuid = trackUuid,
+                Producer = _currentTrackEventProducer,
             });
         }
 
@@ -910,6 +927,7 @@ namespace InstantTraceViewer.Perfetto
                 TrackUuid = trackUuid,
                 IsTrackCounter = true,
                 CounterValue = value,
+                Producer = _currentTrackEventProducer,
             });
         }
 

@@ -217,6 +217,19 @@ namespace InstantTraceViewerUI.Perfetto
             // Each session has its own packet sequences and clocks, so state can't be shared between sessions.
             var processor = new PerfettoPacketProcessor();
 
+            // Like logcat windows, name app UIDs by their packages if the config doesn't get them with android.packages_list.
+            if (!_traceConfig.DataSources.Any(dataSource => dataSource.Config?.Name == "android.packages_list"))
+            {
+                try
+                {
+                    processor.AddPackages(await _adbClient.ListPackagesAsync(_device, cancellationToken));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // App UIDs are shown without package names.
+                }
+            }
+
             // The service only replies to EnableTracing once the session ends (including if the config is rejected).
             Task<EnableTracingResponse> sessionEndedTask = client.EnableTracingAsync(_traceConfig, cancellationToken);
             onStarted();
