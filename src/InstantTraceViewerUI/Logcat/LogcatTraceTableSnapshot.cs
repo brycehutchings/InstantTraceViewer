@@ -8,6 +8,8 @@ namespace InstantTraceViewerUI.Logcat
     {
         public ListBuilderSnapshot<LogcatRecord> RecordSnapshot { get; init; }
 
+        public AdbLogcatProcessTracker ProcessTracker { get; init; }
+
         #region ITraceRecordSnapshot
         public TraceTableSchema Schema { get; init; }
 
@@ -21,13 +23,17 @@ namespace InstantTraceViewerUI.Logcat
 
             if (column == LogcatTraceSource.ColumnProcess)
             {
-                return
-                    traceRecord.ProcessId == -1 ? string.Empty :
-                    !string.IsNullOrEmpty(traceRecord.ProcessName) ? $"{traceRecord.ProcessId} ({traceRecord.ProcessName})" : traceRecord.ProcessId.ToString();
+                if (traceRecord.ProcessId == -1)
+                {
+                    return string.Empty;
+                }
+
+                string processName = ProcessTracker?.GetProcessName(traceRecord.ProcessId, rowIndex);
+                return !string.IsNullOrEmpty(processName) ? $"{traceRecord.ProcessId} ({processName})" : traceRecord.ProcessId.ToString();
             }
             else if (column == LogcatTraceSource.ColumnThread)
             {
-                return traceRecord.ThreadId.ToString();
+                return traceRecord.ThreadId == -1 ? string.Empty : traceRecord.ThreadId.ToString();
             }
             else if (column == LogcatTraceSource.ColumnUid)
             {
@@ -43,8 +49,9 @@ namespace InstantTraceViewerUI.Logcat
                     return $"{traceRecord.Uid.Value} ({aidName})";
                 }
 
-                return !string.IsNullOrEmpty(traceRecord.PackageName)
-                    ? $"{traceRecord.Uid.Value} ({traceRecord.PackageName})"
+                string packageName = ProcessTracker?.GetPackageName(traceRecord.Uid, rowIndex);
+                return !string.IsNullOrEmpty(packageName)
+                    ? $"{traceRecord.Uid.Value} ({packageName})"
                     : traceRecord.Uid.Value.ToString();
             }
             else if (column == LogcatTraceSource.ColumnPriority)
@@ -53,11 +60,11 @@ namespace InstantTraceViewerUI.Logcat
             }
             else if (column == LogcatTraceSource.ColumnTime)
             {
-                return FriendlyStringify.ToString(traceRecord.Timestamp);
+                return traceRecord.Timestamp == default ? string.Empty : FriendlyStringify.ToString(traceRecord.Timestamp);
             }
             else if (column == LogcatTraceSource.ColumnBufferId)
             {
-                return traceRecord.LogId.ToString();
+                return traceRecord.LogId == AdbLogId.Unknown ? string.Empty : traceRecord.LogId.ToString();
             }
             else if (column == LogcatTraceSource.ColumnTag)
             {
@@ -75,7 +82,7 @@ namespace InstantTraceViewerUI.Logcat
         {
             if (column == LogcatTraceSource.ColumnProcess)
             {
-                return RecordSnapshot[rowIndex].ProcessName;
+                return ProcessTracker?.GetProcessName(RecordSnapshot[rowIndex].ProcessId, rowIndex);
             }
             if (column == LogcatTraceSource.ColumnThread)
             {
@@ -88,7 +95,7 @@ namespace InstantTraceViewerUI.Logcat
                 {
                     return null;
                 }
-                return AndroidUid.KnownSystemNames.TryGetValue(record.Uid.Value, out var aidName) ? aidName : record.PackageName;
+                return AndroidUid.KnownSystemNames.TryGetValue(record.Uid.Value, out var aidName) ? aidName : ProcessTracker?.GetPackageName(record.Uid, rowIndex);
             }
             throw new NotSupportedException();
         }

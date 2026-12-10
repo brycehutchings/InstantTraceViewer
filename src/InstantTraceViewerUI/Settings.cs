@@ -159,6 +159,18 @@ namespace InstantTraceViewerUI
             }
         }
 
+        public static string? LogcatOpenLocation
+        {
+            get
+            {
+                return Key.GetValue("LogcatOpenLocation", null) as string;
+            }
+            set
+            {
+                Key.SetValue("LogcatOpenLocation", value!);
+            }
+        }
+
         public static string? PerfettoConfigOpenLocation
         {
             get

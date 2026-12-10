@@ -32,9 +32,6 @@ namespace InstantTraceViewerUI
         private IReadOnlyList<AdbDevice> _adbDevices = null;
         private Exception _adbDevicesException = null;
 
-        // Real-time Logcat and Perfetto sessions are opened on this device, chosen in either menu's device picker.
-        private string _selectedAdbDeviceSerial;
-
         record class MessageBoxData(string Message, string Title, bool IsError);
         private bool _messageBoxDoPopup = false;
         private MessageBoxData? _messageBox = null;
@@ -86,6 +83,11 @@ namespace InstantTraceViewerUI
                 {
                     var perfettoTableSource = new Perfetto.PerfettoTraceSource(file);
                     _windows.Add(new LogViewerWindow(perfettoTableSource));
+                }
+                else if (AdbLogcatTextParser.IsLogcatFile(file))
+                {
+                    var logcatFileTraceSource = new Logcat.LogcatFileTraceSource(file);
+                    _windows.Add(new LogViewerWindow(logcatFileTraceSource));
                 }
                 else
                 {
@@ -274,38 +276,6 @@ namespace InstantTraceViewerUI
                 ImGui.SetNextItemShortcut((int)(ImGuiKey.E | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
                 if (ImGui.BeginMenu("Etw"))
                 {
-                    if (ImGui.MenuItem("Open real-time..."))
-                    {
-                        _windows.Add(new Etw.StartRealTimeSessionWindow());
-                    }
-
-                    if (ImGui.MenuItem("Open real-time from WPRP file..."))
-                    {
-                        // TODO: This blocks the render thread
-                        string file = FileDialog.OpenFile("Windows Performance Recorder Profile Files (*.wprp)|*.wprp",
-                            Settings.WprpOpenLocation);
-                        if (!string.IsNullOrEmpty(file))
-                        {
-                            Settings.WprpOpenLocation = Path.GetDirectoryName(file);
-                            Settings.AddRecentlyOpenedWprp(file);
-
-                            try
-                            {
-                                var wprp = Etw.Wprp.Load(file);
-
-                                // TODO: Show selector window of profiles and their providers. Allow user to uncheck things first.
-                                var selectedProfile = wprp.Profiles[0];
-                                var realTimeSession = Etw.EtwTraceSource.CreateRealTimeSession(selectedProfile.ConvertToSessionProfile());
-
-                                _windows.Add(new LogViewerWindow(realTimeSession));
-                            }
-                            catch (Exception ex)
-                            {
-                                ShowMessageBox($"Failed to open .WPRP file or start ETW session.\n\n{ex.Message}", "Error", isError: true);
-                            }
-                        }
-                    }
-
                     if (ImGui.MenuItem("Open ETL file..."))
                     {
                         string joinedExts = string.Join(';', Etw.EtwTraceSource.EtlFileExtensions.Select(ext => $"*{ext}"));
@@ -338,40 +308,166 @@ namespace InstantTraceViewerUI
                         _showOpenActiveSession = true;
                     }
 
-                    IReadOnlyList<string> wprpMru = Settings.GetRecentlyOpenedWprp();
-                    if (wprpMru.Count > 0)
+                    ImGui.SeparatorText("Real-time");
+
+                    if (ImGui.MenuItem("Start custom session..."))
                     {
-                        ImGui.Separator();
-                        if (ImGui.BeginMenu("Recent WPRP files (real-time)"))
+                        _windows.Add(new Etw.StartRealTimeSessionWindow());
+                    }
+
+                    if (ImGui.MenuItem("Start from WPRP file..."))
+                    {
+                        // TODO: This blocks the render thread
+                        string file = FileDialog.OpenFile("Windows Performance Recorder Profile Files (*.wprp)|*.wprp",
+                            Settings.WprpOpenLocation);
+                        if (!string.IsNullOrEmpty(file))
                         {
-                            foreach (var file in wprpMru)
+                            Settings.WprpOpenLocation = Path.GetDirectoryName(file);
+                            Settings.AddRecentlyOpenedWprp(file);
+
+                            try
                             {
-                                if (ImGui.MenuItem(file))
+                                var wprp = Etw.Wprp.Load(file);
+
+                                // TODO: Show selector window of profiles and their providers. Allow user to uncheck things first.
+                                var selectedProfile = wprp.Profiles[0];
+                                var realTimeSession = Etw.EtwTraceSource.CreateRealTimeSession(selectedProfile.ConvertToSessionProfile());
+
+                                _windows.Add(new LogViewerWindow(realTimeSession));
+                            }
+                            catch (Exception ex)
+                            {
+                                ShowMessageBox($"Failed to open .WPRP file or start ETW session.\n\n{ex.Message}", "Error", isError: true);
+                            }
+                        }
+                    }
+
+                    IReadOnlyList<string> wprpMru = Settings.GetRecentlyOpenedWprp();
+                    if (wprpMru.Count > 0 && ImGui.BeginMenu("Start from recent WPRP file"))
+                    {
+                        foreach (var file in wprpMru)
+                        {
+                            if (ImGui.MenuItem(file))
+                            {
+                                Settings.AddRecentlyOpenedWprp(file);
+
+                                try
                                 {
-                                    Settings.AddRecentlyOpenedWprp(file);
+                                    // TODO: Show selector window of profiles and their providers. Allow user to uncheck things first.
+                                    var wprp = Etw.Wprp.Load(file);
+                                    var realTimeSession = Etw.EtwTraceSource.CreateRealTimeSession(wprp.Profiles[0].ConvertToSessionProfile());
 
-                                    try
-                                    {
-                                        // TODO: Show selector window of profiles and their providers. Allow user to uncheck things first.
-                                        var wprp = Etw.Wprp.Load(file);
-                                        var realTimeSession = Etw.EtwTraceSource.CreateRealTimeSession(wprp.Profiles[0].ConvertToSessionProfile());
-
-                                        _windows.Add(new LogViewerWindow(realTimeSession));
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        ShowMessageBox($"Failed to open .WPRP file.\n\n{ex.Message}", "Error", isError: true);
-                                    }
+                                    _windows.Add(new LogViewerWindow(realTimeSession));
+                                }
+                                catch (Exception ex)
+                                {
+                                    ShowMessageBox($"Failed to open .WPRP file.\n\n{ex.Message}", "Error", isError: true);
                                 }
                             }
-
-                            ImGui.EndMenu();
                         }
+
+                        ImGui.EndMenu();
                     }
 
                     ImGui.EndMenu();
                 }
 
+                ImGui.SetNextItemShortcut((int)(ImGuiKey.L | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
+                if (ImGui.BeginMenu("Logcat"))
+                {
+                    if (ImGui.MenuItem("Open Logcat file..."))
+                    {
+                        string file = FileDialog.OpenFile("Logcat Dump Files (*.txt;*.log)|*.txt;*.log|All Files (*.*)|*.*",
+                            Settings.LogcatOpenLocation);
+                        if (!string.IsNullOrEmpty(file))
+                        {
+                            Settings.LogcatOpenLocation = Path.GetDirectoryName(file);
+                            try
+                            {
+                                var logcatFileTraceSource = new Logcat.LogcatFileTraceSource(file);
+                                _windows.Add(new LogViewerWindow(logcatFileTraceSource));
+                            }
+                            catch (Exception ex)
+                            {
+                                ShowMessageBox($"Failed to open Logcat file.\n\n{ex.Message}", "Error", isError: true);
+                            }
+                        }
+                    }
+
+                    DrawAdbDeviceSections(device =>
+                    {
+                        if (ImGui.MenuItem("Stream logcat"))
+                        {
+                            try
+                            {
+                                var logcatTraceSource = new Logcat.LogcatTraceSource(_adbClient, device);
+                                _windows.Add(new LogViewerWindow(logcatTraceSource));
+                            }
+                            catch (Exception ex)
+                            {
+                                ShowMessageBox($"Failed to open logcat: {ex.Message}", "Error", isError: true);
+                            }
+                        }
+                    });
+
+                    ImGui.EndMenu();
+                }
+
+                ImGui.SetNextItemShortcut((int)(ImGuiKey.P | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
+                if (ImGui.BeginMenu("Perfetto"))
+                {
+                    if (ImGui.MenuItem("Open trace file..."))
+                    {
+                        // TODO: This blocks the render thread
+                        string perfettoFilter = string.Join(';', Perfetto.PerfettoTraceSource.FileExtensions.Select(ext => $"*{ext}"));
+                        string file = FileDialog.OpenFile($"Perfetto capture file ({perfettoFilter})|{perfettoFilter}",
+                            Settings.PerfettoOpenLocation);
+                        if (!string.IsNullOrEmpty(file))
+                        {
+                            Settings.PerfettoOpenLocation = Path.GetDirectoryName(file);
+                            try
+                            {
+                                var tsvTableSource = new Perfetto.PerfettoTraceSource(file);
+                                _windows.Add(new LogViewerWindow(tsvTableSource));
+                            }
+                            catch (Exception ex)
+                            {
+                                ShowMessageBox($"Failed to open perfetto capture file.\n\n{ex.Message}", "Error", isError: true);
+                            }
+                        }
+                    }
+
+                    IReadOnlyList<string> perfettoConfigMru = Settings.GetRecentlyOpenedPerfettoConfig();
+                    DrawAdbDeviceSections(device =>
+                    {
+                        if (ImGui.MenuItem("Start from config file..."))
+                        {
+                            // TODO: This blocks the render thread
+                            string file = FileDialog.OpenFile($"Perfetto trace config ({PerfettoConfigFileFilter})|{PerfettoConfigFileFilter}",
+                                Settings.PerfettoConfigOpenLocation);
+                            if (!string.IsNullOrEmpty(file))
+                            {
+                                Settings.PerfettoConfigOpenLocation = Path.GetDirectoryName(file);
+                                OpenLivePerfettoSession(device, file);
+                            }
+                        }
+
+                        if (perfettoConfigMru.Count > 0 && ImGui.BeginMenu("Start from recent config file"))
+                        {
+                            foreach (var file in perfettoConfigMru)
+                            {
+                                if (ImGui.MenuItem(file))
+                                {
+                                    OpenLivePerfettoSession(device, file);
+                                }
+                            }
+
+                            ImGui.EndMenu();
+                        }
+                    });
+
+                    ImGui.EndMenu();
+                }
 
                 void LoopHeaderOption(Action<bool, string> callback)
                 {
@@ -484,86 +580,6 @@ namespace InstantTraceViewerUI
                     ImGui.EndMenu();
                 }
 
-                ImGui.SetNextItemShortcut((int)(ImGuiKey.L | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
-                if (ImGui.BeginMenu("Logcat"))
-                {
-                    AdbDevice selectedDevice = GetSelectedAdbDevice();
-
-                    if (ImGui.MenuItem("Open real-time", "", false, selectedDevice != null))
-                    {
-                        try
-                        {
-                            var logcatTraceSource = new Logcat.LogcatTraceSource(_adbClient, selectedDevice);
-                            _windows.Add(new LogViewerWindow(logcatTraceSource));
-                        }
-                        catch (Exception ex)
-                        {
-                            ShowMessageBox($"Failed to open logcat: {ex.Message}", "Error", isError: true);
-                        }
-                    }
-
-                    DrawAdbDevicePicker(selectedDevice);
-
-                    ImGui.EndMenu();
-                }
-
-                ImGui.SetNextItemShortcut((int)(ImGuiKey.P | ImGuiKey.ModAlt), ImGuiInputFlags.RouteGlobal);
-                if (ImGui.BeginMenu("Perfetto"))
-                {
-                    AdbDevice selectedDevice = GetSelectedAdbDevice();
-
-                    if (ImGui.MenuItem($"Open Perfetto capture..."))
-                    {
-                        // TODO: This blocks the render thread
-                        string perfettoFilter = string.Join(';', Perfetto.PerfettoTraceSource.FileExtensions.Select(ext => $"*{ext}"));
-                        string file = FileDialog.OpenFile($"Perfetto capture file ({perfettoFilter})|{perfettoFilter}",
-                            Settings.PerfettoOpenLocation);
-                        if (!string.IsNullOrEmpty(file))
-                        {
-                            Settings.PerfettoOpenLocation = Path.GetDirectoryName(file);
-                            try
-                            {
-                                var tsvTableSource = new Perfetto.PerfettoTraceSource(file);
-                                _windows.Add(new LogViewerWindow(tsvTableSource));
-                            }
-                            catch (Exception ex)
-                            {
-                                ShowMessageBox($"Failed to open perfetto capture file.\n\n{ex.Message}", "Error", isError: true);
-                            }
-                        }
-                    }
-
-                    if (ImGui.MenuItem("Open real-time from config file...", "", false, selectedDevice != null))
-                    {
-                        // TODO: This blocks the render thread
-                        string file = FileDialog.OpenFile($"Perfetto trace config ({PerfettoConfigFileFilter})|{PerfettoConfigFileFilter}",
-                            Settings.PerfettoConfigOpenLocation);
-                        if (!string.IsNullOrEmpty(file))
-                        {
-                            Settings.PerfettoConfigOpenLocation = Path.GetDirectoryName(file);
-                            OpenLivePerfettoSession(selectedDevice, file);
-                        }
-                    }
-
-                    IReadOnlyList<string> perfettoConfigMru = Settings.GetRecentlyOpenedPerfettoConfig();
-                    if (perfettoConfigMru.Count > 0 && ImGui.BeginMenu("Recent config files (real-time)", selectedDevice != null))
-                    {
-                        foreach (var file in perfettoConfigMru)
-                        {
-                            if (ImGui.MenuItem(file))
-                            {
-                                OpenLivePerfettoSession(selectedDevice, file);
-                            }
-                        }
-
-                        ImGui.EndMenu();
-                    }
-
-                    DrawAdbDevicePicker(selectedDevice);
-
-                    ImGui.EndMenu();
-                }
-
                 if (ImGui.BeginMenu("About"))
                 {
                     if (ImGui.MenuItem("Open GitHub page"))
@@ -578,55 +594,53 @@ namespace InstantTraceViewerUI
             }
         }
 
-        // Returns the selected device if it is connected. If no connected device is selected and only one is connected,
-        // that device is selected.
-        private AdbDevice GetSelectedAdbDevice()
+        private void DrawAdbDeviceSections(Action<AdbDevice> drawDeviceActions)
         {
             StartAdbDeviceTracking();
 
             // Updated by a background thread.
-            IReadOnlyList<AdbDevice> devices = _adbDevices ?? Array.Empty<AdbDevice>();
-            AdbDevice selectedDevice = devices.FirstOrDefault(d => d.Serial == _selectedAdbDeviceSerial);
-            if (selectedDevice == null && devices.Count == 1)
-            {
-                selectedDevice = devices[0];
-                _selectedAdbDeviceSerial = selectedDevice.Serial;
-            }
-
-            return selectedDevice;
-        }
-
-        private void DrawAdbDevicePicker(AdbDevice selectedDevice)
-        {
-            ImGui.SeparatorText("Android device");
-
-            // Updated by a background thread.
             IReadOnlyList<AdbDevice> devices = _adbDevices;
             Exception devicesException = _adbDevicesException;
+
             if (devicesException != null)
             {
                 // TODO: See if adb.exe is in the PATH and offer to start the server.
-                ImGui.TextDisabled($"ADB error: {devicesException.Message}");
-            }
-            else if (devices == null)
-            {
-                ImGui.TextDisabled("Connecting...");
-            }
-            else if (devices.Count == 0)
-            {
-                ImGui.TextDisabled("No devices found");
+                ImGui.SeparatorText("Real-time (ADB)");
+                ImGui.MenuItem("ADB error", "", false, false);
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.TextUnformatted($"ADB error: {devicesException.Message}");
+                    ImGui.EndTooltip();
+                }
+                return;
             }
 
-            // Keep the menu open so it's clear which device was selected.
-            ImGui.PushItemFlag(ImGuiItemFlags.AutoClosePopups, false);
-            foreach (var device in devices ?? Array.Empty<AdbDevice>())
+            if (devices == null)
             {
-                if (ImGui.MenuItem($"{device.Codename} {device.Model} {device.Serial}", "", device.Serial == selectedDevice?.Serial))
-                {
-                    _selectedAdbDeviceSerial = device.Serial;
-                }
+                ImGui.SeparatorText("Real-time (ADB)");
+                ImGui.MenuItem("Connecting to ADB...", "", false, false);
+                return;
             }
-            ImGui.PopItemFlag();
+
+            if (devices.Count == 0)
+            {
+                ImGui.SeparatorText("Real-time (ADB)");
+                ImGui.MenuItem("No ADB devices found", "", false, false);
+                return;
+            }
+
+            foreach (var device in devices)
+            {
+                string label = !string.IsNullOrEmpty(device.Model)
+                    ? $"{device.Model} - {device.Serial}"
+                    : device.Serial;
+
+                ImGui.PushID(device.Serial);
+                ImGui.SeparatorText($"Real-time ({label})");
+                drawDeviceActions(device);
+                ImGui.PopID();
+            }
         }
 
         private void OpenLivePerfettoSession(AdbDevice device, string configFile)

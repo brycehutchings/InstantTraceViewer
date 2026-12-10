@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace InstantTraceViewer.Adb
 {
     public static class AndroidUid
@@ -47,10 +49,75 @@ namespace InstantTraceViewer.Adb
             [9999] = "nobody",
         };
 
+        private static readonly IReadOnlyDictionary<string, uint> KnownSystemUidsByName =
+            KnownSystemNames.ToDictionary(kvp => kvp.Value, kvp => kvp.Key, StringComparer.Ordinal);
+
         /// <summary>
         /// The UID without its Android user, which is what packages.list and the AIDs above use.
         /// </summary>
         public static uint GetAppId(uint uid) => uid % PerUserRange;
+
+        /// <summary>
+        /// Parses a UID token as printed by `adb logcat -v uid` or `ps` (e.g. "1000", "system", "u0_a57", "u0_i3", "u10_system").
+        /// </summary>
+        public static bool TryParseUid(ReadOnlySpan<char> token, out uint uid)
+        {
+            uid = 0;
+            if (token.IsEmpty)
+            {
+                return false;
+            }
+
+            if (uint.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out uid))
+            {
+                return true;
+            }
+
+            if (token[0] == 'u' && token.Length >= 4)
+            {
+                int userEnd = 1;
+                while (userEnd < token.Length && char.IsAsciiDigit(token[userEnd]))
+                {
+                    userEnd++;
+                }
+
+                if (userEnd > 1 && userEnd < token.Length &&
+                    uint.TryParse(token.Slice(1, userEnd - 1), NumberStyles.None, CultureInfo.InvariantCulture, out uint userId) &&
+                    userId <= (uint.MaxValue - PerUserRange) / PerUserRange)
+                {
+                    int suffixStart = token[userEnd] == '_' ? userEnd + 1 : userEnd;
+                    if (suffixStart < token.Length)
+                    {
+                        ReadOnlySpan<char> suffix = token.Slice(suffixStart);
+                        if (suffix.Length >= 2 &&
+                            uint.TryParse(suffix.Slice(1), NumberStyles.None, CultureInfo.InvariantCulture, out uint appId))
+                        {
+                            (uint offset, uint maxAppIdExclusive)? range = suffix[0] switch
+                            {
+                                'a' => (FirstApplicationUid, FirstIsolatedUid - FirstApplicationUid),
+                                's' => (0u, FirstApplicationUid),
+                                'i' => (FirstIsolatedUid, PerUserRange - FirstIsolatedUid),
+                                _ => null,
+                            };
+
+                            if (range.HasValue && appId < range.Value.maxAppIdExclusive)
+                            {
+                                uid = userId * PerUserRange + range.Value.offset + appId;
+                                return true;
+                            }
+                        }
+
+                        if (KnownSystemUidsByName.TryGetValue(suffix.ToString(), out uint systemAppId))
+                        {
+                            uid = userId * PerUserRange + systemAppId;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return KnownSystemUidsByName.TryGetValue(token.ToString(), out uid);
+        }
 
         /// <summary>
         /// Formats a UID like the USER column of Android's ps, e.g. "system", "u0_a57" (app), "u0_i3" (isolated process)

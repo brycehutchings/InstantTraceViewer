@@ -2,10 +2,6 @@ using Hexa.NET.ImGui;
 using InstantTraceViewer;
 using InstantTraceViewer.Adb;
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,6 +32,8 @@ namespace InstantTraceViewerUI.Logcat
 
         private readonly ReaderWriterLockSlim _traceRecordsLock = new ReaderWriterLockSlim();
         private ListBuilder<LogcatRecord> _traceRecords = new ListBuilder<LogcatRecord>();
+        private AdbLogcatProcessTracker _processTracker = new(allowRetroactive: false);
+        private int _rowCount = 0;
         private int _generationId = 0;
         private readonly CancellationTokenSource _tokenSource = new CancellationTokenSource();
         private readonly AdbClient _adbClient;
@@ -55,9 +53,6 @@ namespace InstantTraceViewerUI.Logcat
         private volatile string _connectionError;
         private readonly SemaphoreSlim _reconnectRequested = new SemaphoreSlim(0, 1);
 
-        private readonly ConcurrentDictionary<int, string> _processNames = new ConcurrentDictionary<int, string>();
-        private readonly ConcurrentDictionary<uint, string> _uidPackageNames = new ConcurrentDictionary<uint, string>();
-
         public LogcatTraceSource(AdbClient adbClient, AdbDevice device)
         {
             _adbClient = adbClient;
@@ -73,13 +68,16 @@ namespace InstantTraceViewerUI.Logcat
         {
             _adbClient.ExecuteShellCommandAsync(_device, "logcat -c", CancellationToken.None).GetAwaiter().GetResult();
 
-            // Refresh the process and package name maps.
-            RefreshProcessAndPackageNames();
+            // Populate a fresh tracker so existing snapshots keep their prior row-index spans intact.
+            var newTracker = new AdbLogcatProcessTracker(allowRetroactive: false);
+            RefreshProcessAndPackageNamesAsync(newTracker, CancellationToken.None).GetAwaiter().GetResult();
 
             _traceRecordsLock.EnterWriteLock();
             try
             {
                 _traceRecords = new();
+                _processTracker = newTracker;
+                _rowCount = 0;
                 _generationId++;
             }
             finally
@@ -88,31 +86,29 @@ namespace InstantTraceViewerUI.Logcat
             }
         }
 
-        private void RefreshProcessAndPackageNames()
-            => RefreshProcessAndPackageNamesAsync(CancellationToken.None).GetAwaiter().GetResult();
-
-        private async Task RefreshProcessAndPackageNamesAsync(CancellationToken cancellationToken)
+        private async Task RefreshProcessAndPackageNamesAsync(AdbLogcatProcessTracker tracker, CancellationToken cancellationToken)
         {
+            int currentRowIndex;
+            _traceRecordsLock.EnterReadLock();
+            try
+            {
+                currentRowIndex = tracker == _processTracker ? _rowCount : 0;
+            }
+            finally
+            {
+                _traceRecordsLock.ExitReadLock();
+            }
+
             foreach (var process in await _adbClient.ListProcessesAsync(_device, cancellationToken))
             {
-                _processNames.AddOrUpdate(process.ProcessId, _ => process.Name, (_, _) => process.Name);
+                tracker.SetProcessName(process.ProcessId, process.Name, currentRowIndex);
             }
 
-            // `pm list packages -U` groups multiple package names under the same UID when a sharedUserId is in use
-            // (e.g. UID 1000 covers many system packages). Concatenate them so the UID column still surfaces every mapped name.
             foreach (var package in await _adbClient.ListPackagesAsync(_device, cancellationToken))
             {
-                _uidPackageNames.AddOrUpdate(
-                    package.Uid,
-                    _ => package.PackageName,
-                    (_, existing) => ContainsPackageToken(existing, package.PackageName) ? existing : $"{existing},{package.PackageName}");
+                tracker.AddPackageName(package.Uid, package.PackageName, currentRowIndex);
             }
         }
-
-        // Returns true if commaJoinedPackages already lists candidate as a comma-separated token. Wrapping both strings in commas
-        // avoids substring false positives (e.g. "com.example" being considered "contained in" "com.example.foo").
-        private static bool ContainsPackageToken(string commaJoinedPackages, string candidate)
-            => $",{commaJoinedPackages},".Contains($",{candidate},", StringComparison.Ordinal);
 
         public bool CanPause => true;
         public bool IsPaused { get; private set; }
@@ -134,6 +130,7 @@ namespace InstantTraceViewerUI.Logcat
                 return new LogcatTraceTableSnapshot
                 {
                     RecordSnapshot = _traceRecords.CreateSnapshot(),
+                    ProcessTracker = _processTracker,
                     GenerationId = _generationId,
                     Schema = _schema,
                 };
@@ -228,11 +225,13 @@ namespace InstantTraceViewerUI.Logcat
 
         private async Task ReadLogcatAsync(CancellationToken cancellationToken, Action onConnected)
         {
-            void AddTraceRecord(LogcatRecord record)
+            void AddTraceRecord(AdbLogEntry entry, LogcatRecord record)
             {
                 _traceRecordsLock.EnterWriteLock();
                 try
                 {
+                    int rowIndex = _rowCount++;
+                    _processTracker.Observe(entry, rowIndex);
                     _traceRecords.Add(record);
                 }
                 finally
@@ -241,7 +240,7 @@ namespace InstantTraceViewerUI.Logcat
                 }
             }
 
-            await RefreshProcessAndPackageNamesAsync(cancellationToken);
+            await RefreshProcessAndPackageNamesAsync(_processTracker, cancellationToken);
 
             await foreach (AdbLogEntry androidLogEntry in _adbClient.RunLogServiceAsync(
                 _device,
@@ -262,22 +261,11 @@ namespace InstantTraceViewerUI.Logcat
                     continue;
                 }
 
-                ProcessSystemMessage(androidLogEntry);
-
-                _processNames.TryGetValue(androidLogEntry.ProcessId, out string processName);
-                string packageName = null;
-                if (androidLogEntry.Uid.HasValue)
-                {
-                    _uidPackageNames.TryGetValue(androidLogEntry.Uid.Value, out packageName);
-                }
-
-                AddTraceRecord(new LogcatRecord
+                AddTraceRecord(androidLogEntry, new LogcatRecord
                 {
                     ProcessId = androidLogEntry.ProcessId,
-                    ProcessName = processName,
                     ThreadId = androidLogEntry.ThreadId,
                     Uid = androidLogEntry.Uid,
-                    PackageName = packageName,
                     Timestamp = androidLogEntry.TimeStamp.ToLocalTime().DateTime,
                     Priority = androidLogEntry.Priority,
                     Message = androidLogEntry.Message,
@@ -285,105 +273,6 @@ namespace InstantTraceViewerUI.Logcat
                     LogId = androidLogEntry.Id,
                 });
             }
-        }
-
-        // Matches messages like:
-        //   Start proc 12345:com.example.app/u0a123 for activity {com.example.app/com.example.app.MainActivity}
-        // procName and uidToken come from the "<pid>:<procName>/<uidToken>" prefix (Android 8+); they are
-        // optional so pre-8 formats still match, in which case procName falls back to packageName below.
-        // procName can differ from packageName when an app declares a process suffix, e.g. "com.example.app:remoteworker".
-        private static readonly Regex ActivityManagerStartProc = new Regex(@"Start proc (?<pid>\d+)(?::(?<procName>[^\s/]+)/(?<uidToken>\S+))?.*\{(?<packageName>[^\s/]+)[/].*}");
-
-        private void ProcessSystemMessage(AdbLogEntry androidLogEntry)
-        {
-            if (androidLogEntry.Tag == "ActivityManager")
-            {
-                if (androidLogEntry.Message.StartsWith("Start proc"))
-                {
-                    var match = ActivityManagerStartProc.Match(androidLogEntry.Message);
-                    if (match.Success)
-                    {
-                        var packageName = match.Groups["packageName"].Value;
-                        var procName = match.Groups["procName"].Success ? match.Groups["procName"].Value : packageName;
-
-                        _processNames.AddOrUpdate(
-                            int.Parse(match.Groups["pid"].Value),
-                            _ => procName,
-                            (_, _) => procName);
-
-                        if (match.Groups["uidToken"].Success)
-                        {
-                            var uid = DecodeAndroidUidToken(match.Groups["uidToken"].Value);
-                            if (uid.HasValue)
-                            {
-                                _uidPackageNames.AddOrUpdate(
-                                    uid.Value,
-                                    _ => packageName,
-                                    (_, existing) => ContainsPackageToken(existing, packageName) ? existing : $"{existing},{packageName}");
-                            }
-                        }
-                    }
-                    else
-                    {
-                        Debug.WriteLine($"Regex failed to parse ActivityManager 'Start proc' message: {androidLogEntry.Message}");
-                    }
-                }
-            }
-        }
-
-        // Decodes Android's UserHandle.formatUid() token into a Linux UID.
-        //   bare integer     -> that integer (system UIDs below FIRST_APPLICATION_UID = 10000)
-        //   u<user>a<n>      -> user*100000 + 10000 + n    (installed app)
-        //   u<user>s<n>      -> user*100000 + n            (shared system UID inside a user profile, n < 10000)
-        //   u<user>i<n>      -> user*100000 + 99000 + n    (isolated process)
-        internal static uint? DecodeAndroidUidToken(string token)
-        {
-            if (string.IsNullOrEmpty(token))
-            {
-                return null;
-            }
-
-            if (uint.TryParse(token, out var bare))
-            {
-                return bare;
-            }
-
-            if (token[0] != 'u' || token.Length < 4)
-            {
-                return null;
-            }
-
-            int userEnd = 1;
-            while (userEnd < token.Length && char.IsDigit(token[userEnd]))
-            {
-                userEnd++;
-            }
-
-            if (userEnd == 1 || userEnd >= token.Length - 1)
-            {
-                return null;
-            }
-
-            if (!uint.TryParse(token.AsSpan(1, userEnd - 1), out var userId))
-            {
-                return null;
-            }
-
-            uint offset;
-            switch (token[userEnd])
-            {
-                case 'a': offset = 10000; break;
-                case 's': offset = 0; break;
-                case 'i': offset = 99000; break;
-                default: return null;
-            }
-
-            if (!uint.TryParse(token.AsSpan(userEnd + 1), out var appId))
-            {
-                return null;
-            }
-
-            return userId * 100000u + offset + appId;
         }
     }
 }
